@@ -17,8 +17,6 @@ final class TouchReplayTests: XCTestCase {
         var knownIssue: String? = nil
     }
 
-    private static let fourFingerIssue = "A four-finger gesture can pass through a three-finger state (fixed in #4)"
-
     /// Expected swipes per scenario. Names match the recording script.
     private static let expectations: [String: Expectation] = [
         "three-up": Expectation(swipes: [.up]),
@@ -28,10 +26,10 @@ final class TouchReplayTests: XCTestCase {
         "three-slow-up": Expectation(swipes: [.up]),
         "three-small": Expectation(swipes: []),
         "two-scroll": Expectation(swipes: []),
-        "four-up": Expectation(swipes: [], knownIssue: fourFingerIssue),
-        "four-staggered-up": Expectation(swipes: [], knownIssue: fourFingerIssue),
-        "four-staggered-left": Expectation(swipes: [], knownIssue: fourFingerIssue),
-        "four-lift-early": Expectation(swipes: [], knownIssue: fourFingerIssue)
+        "four-up": Expectation(swipes: []),
+        "four-staggered-up": Expectation(swipes: []),
+        "four-staggered-left": Expectation(swipes: []),
+        "four-lift-early": Expectation(swipes: [])
     ]
 
     private let fixtures = URL(fileURLWithPath: #filePath)

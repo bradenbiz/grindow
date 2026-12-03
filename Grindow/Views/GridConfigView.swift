@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// The main grid configuration view where users arrange their Spaces in a 2D grid.
-/// Shows detected spaces and lets users drag them into position.
+/// The main grid configuration view where users arrange their Spaces in a 2D grid,
+/// rename Spaces, switch to any Space, or add new regular Desktops.
 struct GridConfigView: View {
     @ObservedObject var spaceManager: SpaceManager
     @ObservedObject var spaceGrid: SpaceGrid
@@ -15,15 +15,28 @@ struct GridConfigView: View {
     var body: some View {
         VStack(spacing: 16) {
             headerSection
-            Picker("Display", selection: Binding(get: { spaceManager.selectedDisplayID }, set: { spaceManager.selectDisplay($0) })) {
-                ForEach(spaceManager.displays) { display in Text(display.name).tag(display.id) }
+            if spaceManager.displays.count > 1 {
+                Picker("Display", selection: Binding(
+                    get: { spaceManager.selectedDisplayID },
+                    set: { spaceManager.selectDisplay($0) }
+                )) {
+                    ForEach(spaceManager.displays) { display in
+                        Text(display.name).tag(display.id)
+                    }
+                }
+                .frame(maxWidth: 280)
             }
             gridDimensionControls
             gridView
+            if let error = spaceManager.lastError {
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
             legendSection
         }
         .padding(20)
-        .frame(minWidth: 500, minHeight: 400)
+        .frame(minWidth: 540, minHeight: 440)
         .alert(
             "Rename Space",
             isPresented: Binding(
@@ -48,103 +61,140 @@ struct GridConfigView: View {
                 .font(.title2)
                 .fontWeight(.semibold)
 
-            Text("Arrange your Spaces in a 2D grid. Swipe vertically to move between rows.")
+            Text("Drag Spaces to arrange your 2D grid. Double-click to switch, right-click to rename.")
                 .font(.caption)
-                .foregroundColor(.secondary)
+                .foregroundStyle(.secondary)
         }
     }
 
     // MARK: - Dimension Controls
 
     private var gridDimensionControls: some View {
-        HStack(spacing: 20) {
-            HStack {
-                Text("Rows:")
-                    .font(.body)
+        HStack(spacing: 14) {
+            HStack(spacing: 6) {
+                Text("Rows")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
                 Stepper("\(settings.gridRows)", value: $settings.gridRows, in: 1...6)
-                    .frame(width: 100)
+                    .frame(width: 72)
             }
 
-            HStack {
-                Text("Columns:")
-                    .font(.body)
+            HStack(spacing: 6) {
+                Text("Columns")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
                 Stepper("\(settings.gridColumns)", value: $settings.gridColumns, in: 1...9)
-                    .frame(width: 100)
+                    .frame(width: 72)
             }
 
             Spacer()
+
+            Button(action: { spaceManager.addDesktop() }) {
+                HStack(spacing: 5) {
+                    if spaceManager.isAddingDesktop {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Image(systemName: "plus")
+                    }
+                    Text("New Desktop")
+                }
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(spaceManager.isAddingDesktop)
 
             Button("Auto-Arrange") {
                 autoArrangeSpaces()
             }
             .buttonStyle(.bordered)
-
-            Button("Refresh Spaces") {
-                spaceManager.refreshSpaces()
-                autoArrangeSpaces()
-            }
-            .buttonStyle(.bordered)
         }
-        .padding(.horizontal)
     }
 
     // MARK: - Grid
 
     private var gridView: some View {
-        VStack(spacing: 4) {
+        VStack(spacing: 6) {
             ForEach(0..<spaceGrid.rows, id: \.self) { row in
-                HStack(spacing: 4) {
+                HStack(spacing: 6) {
                     ForEach(0..<spaceGrid.columns, id: \.self) { col in
                         gridCell(row: row, col: col)
                     }
                 }
             }
         }
-        .padding(8)
-        .background(Color(nsColor: .controlBackgroundColor))
-        .cornerRadius(8)
+        .padding(12)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        )
     }
 
     private func gridCell(row: Int, col: Int) -> some View {
         let position = GridPosition(row: row, column: col)
         let spaceID = spaceGrid.spaceID(at: position)
-        let isCurrentSpace = spaceGrid.currentPosition == position && spaceID != nil
+        let isCurrentSpace = spaceID != nil && spaceID == spaceManager.activeSpaceID
         let spaceInfo = spaceID.flatMap { id in spaceManager.spaces.first(where: { $0.id == id }) }
         let isHovered = hoveredCell == position
 
         return ZStack {
-            RoundedRectangle(cornerRadius: 8)
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(cellBackgroundColor(isCurrentSpace: isCurrentSpace, hasSpace: spaceID != nil, isHovered: isHovered))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 8)
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .strokeBorder(
-                            isCurrentSpace ? Color.accentColor : Color.gray.opacity(0.3),
-                            lineWidth: isCurrentSpace ? 2 : 1
+                            borderColor(isCurrentSpace: isCurrentSpace, isHovered: isHovered, hasSpace: spaceID != nil),
+                            style: spaceID != nil || isHovered
+                                ? StrokeStyle(lineWidth: isCurrentSpace || isHovered ? 2 : 1)
+                                : StrokeStyle(lineWidth: 1, dash: [4, 3])
                         )
                 )
 
-            VStack(spacing: 4) {
-                if let info = spaceInfo {
-                    Image(systemName: info.type == .fullscreen ? "rectangle.fill" : "desktopcomputer")
-                        .font(.title3)
-                        .foregroundColor(isCurrentSpace ? .white : .primary)
+            if let info = spaceInfo {
+                VStack(spacing: 5) {
+                    Image(systemName: info.type == .fullscreen ? "arrow.up.left.and.arrow.down.right" : "desktopcomputer")
+                        .font(.system(size: info.type == .fullscreen ? 15 : 18, weight: .medium))
+                        .foregroundStyle(isCurrentSpace ? Color.white : (info.type == .fullscreen ? Color.accentColor : Color.primary))
 
                     Text(info.label)
-                        .font(.caption2)
+                        .font(.system(size: 12, weight: .medium))
                         .lineLimit(1)
-                        .foregroundColor(isCurrentSpace ? .white : .primary)
-                } else {
-                    Image(systemName: "plus.dashed")
-                        .font(.title3)
-                        .foregroundColor(.secondary)
+                        .minimumScaleFactor(0.75)
+                        .truncationMode(.tail)
+                        .foregroundStyle(isCurrentSpace ? Color.white : Color.primary)
+                        .padding(.horizontal, 4)
 
-                    Text("Empty")
-                        .font(.caption2)
-                        .foregroundColor(.secondary)
+                    Text(subtitle(for: info))
+                        .font(.system(size: 10))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                        .foregroundStyle(isCurrentSpace ? Color.white.opacity(0.78) : Color.secondary)
                 }
+            } else {
+                Button(action: { spaceManager.addDesktop() }) {
+                    VStack(spacing: 4) {
+                        Image(systemName: "plus")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        Text("Empty")
+                            .font(.caption2)
+                            .lineLimit(1)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+                .buttonStyle(.plain)
+                .disabled(spaceManager.isAddingDesktop)
+                .help("Click to create a new Desktop, or drop a Space here")
             }
         }
-        .frame(minWidth: 80, minHeight: 70)
+        .frame(minWidth: 44, maxWidth: .infinity, minHeight: 68, maxHeight: .infinity)
+        .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .onTapGesture(count: 2) {
+            if let id = spaceID {
+                spaceManager.switchToSpace(id: id)
+            }
+        }
         .onDrop(of: [.plainText], isTargeted: Binding(
             get: { hoveredCell == position },
             set: { if $0 { hoveredCell = position } else if hoveredCell == position { hoveredCell = nil } }
@@ -160,16 +210,30 @@ struct GridConfigView: View {
         }
         .contextMenu {
             if let id = spaceID {
+                Button("Switch to Space") {
+                    spaceManager.switchToSpace(id: id)
+                }
+                Divider()
                 Button("Rename…") { beginRename(spaceID: id) }
                 if settings.customName(forSpaceID: id) != nil {
                     Button("Reset to Default Name") {
                         settings.setCustomName(nil, forSpaceID: id)
                         spaceManager.refreshSpaces()
+                        spaceManager.onChange?()
                     }
+                }
+            } else {
+                Button("New Desktop") {
+                    spaceManager.addDesktop()
                 }
             }
         }
-        .help(spaceInfo?.label ?? "Empty cell (\(row), \(col))")
+        .help(spaceInfo?.label ?? "Empty slot (\(row + 1), \(col + 1))")
+    }
+
+    private func subtitle(for info: SpaceInfo) -> String {
+        if info.type == .fullscreen { return "Full Screen" }
+        return settings.customName(forSpaceID: info.id) != nil ? "Desktop \(info.number)" : "Desktop"
     }
 
     private func beginRename(spaceID: UInt64) {
@@ -185,47 +249,46 @@ struct GridConfigView: View {
         renamingSpaceID = nil
         renameText = ""
         spaceManager.refreshSpaces()
+        spaceManager.onChange?()
     }
 
     private func cellBackgroundColor(isCurrentSpace: Bool, hasSpace: Bool, isHovered: Bool) -> Color {
-        if isCurrentSpace {
-            return Color.accentColor
-        }
-        if isHovered {
-            return Color.accentColor.opacity(0.2)
-        }
-        if hasSpace {
-            return Color(nsColor: .controlColor)
-        }
-        return Color(nsColor: .controlBackgroundColor)
+        if isCurrentSpace { return Color.accentColor }
+        if isHovered { return Color.accentColor.opacity(0.18) }
+        if hasSpace { return Color(nsColor: .controlColor) }
+        return Color.primary.opacity(0.02)
+    }
+
+    private func borderColor(isCurrentSpace: Bool, isHovered: Bool, hasSpace: Bool) -> Color {
+        if isCurrentSpace || isHovered { return Color.accentColor }
+        return Color.primary.opacity(hasSpace ? 0.14 : 0.10)
     }
 
     // MARK: - Legend
 
     private var legendSection: some View {
         HStack(spacing: 16) {
-            legendItem(color: .accentColor, label: "Current Space")
+            legendItem(color: .accentColor, label: "Active Space")
             legendItem(color: Color(nsColor: .controlColor), label: "Assigned Space")
             legendItem(color: Color(nsColor: .controlBackgroundColor), label: "Empty Slot")
 
             Spacer()
 
-            Text("\(spaceManager.spaces.count) spaces detected")
+            Text("\(spaceManager.spaces.count) spaces on display")
                 .font(.caption)
-                .foregroundColor(.secondary)
+                .foregroundStyle(.secondary)
         }
-        .padding(.horizontal)
     }
 
     private func legendItem(color: Color, label: String) -> some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 5) {
             RoundedRectangle(cornerRadius: 3)
                 .fill(color)
-                .frame(width: 12, height: 12)
-                .overlay(RoundedRectangle(cornerRadius: 3).stroke(Color.gray.opacity(0.3)))
+                .frame(width: 11, height: 11)
+                .overlay(RoundedRectangle(cornerRadius: 3).stroke(Color.primary.opacity(0.2)))
             Text(label)
                 .font(.caption)
-                .foregroundColor(.secondary)
+                .foregroundStyle(.secondary)
         }
     }
 
@@ -234,12 +297,8 @@ struct GridConfigView: View {
     private func autoArrangeSpaces() {
         let spaceIDs = spaceManager.spaces.map { $0.id }
         spaceGrid.arrange(spaceIDs: spaceIDs, rows: settings.gridRows, columns: settings.gridColumns)
-
-        // Update current position
         let activeID = spaceManager.getActiveSpaceID()
         spaceGrid.updateCurrentPosition(forSpaceID: activeID)
-
-        // Save layout
         settings.saveLayout(spaceGrid.grid, for: spaceManager.selectedDisplayID)
     }
 
@@ -253,7 +312,6 @@ struct GridConfigView: View {
 
             DispatchQueue.main.async {
                 guard spaceManager.selectedDisplayID == displayID else { return }
-                // Find source position
                 for r in 0..<spaceGrid.rows {
                     for c in 0..<spaceGrid.columns {
                         let pos = GridPosition(row: r, column: c)

@@ -35,11 +35,16 @@ typedef struct {
 // topology can't be read (bounds guard degrades) but synthesis still works.
 bool strafe_cgs_available(void);
 
-// Runtime OS capability; macOS 27 requires augmented synthetic gestures and
-// reverses the sign of incoming horizontal progress/velocity.
+// Runtime OS capability; macOS 27 requires augmented synthetic gestures.
 bool strafe_uses_iohid_payload(void);
+// True when posted horizontal progress/velocity must be negated: macOS 27 with
+// Natural scrolling on. Incoming real gestures are never reversed.
+bool strafe_posted_sign_reversed(void);
 bool strafe_event_moves_right(double progressOrVelocity);
 void strafe_clear_swipe_motion(CGEventRef event);
+// Tag written into kCGEventSourceUserData on every synthetic event posted by Grindow.
+int64_t strafe_synthetic_event_tag(void);
+int64_t strafe_event_source_user_data(CGEventRef event);
 
 // --- Synthesis (SPEC §1.4, §1.5) ------------------------------------------
 // Post one instant single-step dock swipe: began -> changed -> ended, all
@@ -81,6 +86,7 @@ int64_t strafe_cgs_event_dock_control(void);    // 30
 int64_t strafe_cgs_event_gesture(void);         // 29
 int64_t strafe_iohid_event_dock_swipe(void);    // 23
 int64_t strafe_gesture_motion_horizontal(void); // 1
+int64_t strafe_gesture_motion_vertical(void);   // 2
 int64_t strafe_gesture_phase_began(void);       // 1
 int64_t strafe_gesture_phase_changed(void);     // 2
 int64_t strafe_gesture_phase_ended(void);       // 4
@@ -106,10 +112,16 @@ int32_t strafe_field_gesture_phase(void);     // 132 -> CGSGesturePhase
 // bit shift (1<<29)|(1<<30). Key events are deliberately NOT masked — see the
 // KEY-EVENTS-IN-MASK DETERMINATION at the definition in CStrafe.c.
 uint64_t strafe_tap_event_mask(void);
+// Mask for dock-control (30) events only, used for zero-cursor-latency active suppression.
+uint64_t strafe_dock_control_tap_mask(void);
 
 // --- Overlay / Exposé passthrough (SPEC §2.5) -----------------------------
 // True when App Exposé or Mission Control is up (Dock windows at layers 18/20).
 bool strafe_is_expose_active(void);
+
+// True if any normal (layer 0) window currently lives on the given Space.
+// Returns true defensively if the private CGS symbol is unavailable.
+bool strafe_space_has_windows(uint64_t spaceID);
 
 #ifdef __cplusplus
 }

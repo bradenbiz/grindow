@@ -1,105 +1,101 @@
-# Grindow — Status (2026-09-28)
+# Grindow — Status (2026-12-03)
 
-## Current switching implementation
+## Current implementation
 
-Grindow uses Strafe-derived synthetic Dock-swipe events through macOS's native
-transition path. Source provenance and license notices are in
-`Grindow/Vendor/Strafe/README.md` and `LICENSE`; the license ships in app Resources.
+Grindow navigates macOS Spaces in a per-display 2D grid using three-finger
+trackpad swipes or global keyboard shortcuts, backed by Strafe-derived synthetic
+Dock-swipe events through macOS's native transition path. Source provenance and
+license notices are in `Grindow/Vendor/Strafe/README.md` and `LICENSE`; the
+license ships in app Resources.
 
-Each connected display has its own ordered Space roster, current Space, saved grid
-layout, and display picker. Gestures select the display under the pointer when
-tracking starts. Disconnected display rosters are excluded. The grid expands to
-show all Spaces if the selected dimensions are too small.
+### Trackpad input & gesture handling
+- **Split two-tap architecture (`GestureInterceptor`):**
+  1. A **listen-only** `CGEventTap` on `NSEvent.EventType.gesture` and pointer
+     buttons reads indirect, non-resting finger contacts via `NSEvent.allTouches()`
+     (public API only; no MultitouchSupport) with zero cursor latency.
+     `normalizedPosition` is guarded by an Objective-C exception catcher
+     (`ObjCExceptionCatcher.m`) for Universal Control safety.
+  2. An **active** `CGEventTap` on `kCGSEventDockControl` (event 30) only
+     suppresses macOS's built-in 3-finger horizontal and vertical Dock swipes
+     while 3 fingers are active, letting 4-finger Mission Control / App Exposé /
+     Space swipes, Magic Mouse gestures, Mission Control navigation, and
+     Grindow's own tagged synthetic bursts pass through untouched.
+- **Hardened touch filtering (`TouchFilter` + `SwipeInputPipeline`):**
+  - Ignores transient mid-swipe empty/partial `allTouches()` reports (holding
+    short reports for 150 ms unless `.ended`/`.cancelled` is reported) so swipes
+    aren't dropped mid-gesture and 4-finger latches aren't cleared prematurely.
+  - Recovers cleanly from missed lifts via 500 ms stale timeout or fresh finger
+    sets, suppresses touches while a mouse button is held (click-drag and
+    Three-Finger Drag), and self-heals taps on a 2-second health timer and
+    `NSWorkspace.didWakeNotification`.
+- **One-click Trackpad Setup (`NativeTrackpadGestures`):** detects horizontal,
+  vertical, Dock, and Three-Finger Drag conflicts and offers one-click
+  "Move macOS Gestures to 4 Fingers" with snapshot backup and restore.
+- All four swipe directions are inverted by default (fingers up navigate down,
+  left navigate right); toggleable in Settings.
 
-All four swipe directions are inverted by default: fingers up navigate down,
-down navigate up, left navigate right, and right navigate left. Settings offers
-one Invert all swipe directions toggle for both axes. Cell clicks are unchanged.
+### Space discovery, switching, hotkeys, and desktop creation
+- **Per-display Space roster (`DisplaySpaces`, `SpaceManager`):** each connected
+  display keeps its own Space list, active Space, and saved grid layout
+  (re-reflowed cleanly on column changes). Disconnected ghost displays are
+  filtered out. Full-screen Spaces extract their live app name(s) from
+  `TileLayoutManager.TileSpaces` (for example "Brave Browser", "T3 Code") with
+  fallback to "Full Screen N"; custom names still override everything.
+- **Auto-refresh:** listens to active Space changes, screen parameter changes,
+  and debounced workspace app lifecycle notifications; popover and Grid Layout
+  window always sync on open and clear resolved errors.
+- **Fast native switching (`CStrafe.c`, `SpaceSwitchCoordinator`):**
+  - Uses `1e-4` progress on macOS 26 (avoiding Apple Silicon float32 subnormal
+    flush-to-zero on `FLT_TRUE_MIN`) and `0.1` on macOS 27 (avoiding blank
+    landings), with Strafe's Natural-scrolling sign check on macOS 27.
+  - Adjacent switches support Instant, Quick, and Smooth transitions; longer
+    jumps post a synchronous burst with distance-scaled velocity and verify the
+    final destination.
+  - **Empty-desktop yank guard:** when landing on an empty Desktop after a
+    Grindow switch, briefly activates Grindow (`.accessory` / `LSUIElement`) so
+    macOS Dock doesn't yank focus back to another Space.
+- **Global keyboard shortcuts (`HotkeyManager`):** Carbon `RegisterEventHotKey`
+  arrow-key navigation (`⌃⌥`, `⌃⇧`, `⌥⇧`, or `⌃⌥⇧` + arrows; default `⌃⌥`).
+- **Desktop creation (`MissionControlHelper`):** adds regular Desktop Spaces
+  without disabling SIP by invoking Mission Control's language-independent
+  `mc.spaces.add` Accessibility button (supporting both macOS 26 Dock and
+  macOS 27 WindowManager AX hierarchies).
+- **Launch at Login:** wired to `SMAppService.mainApp` (macOS 13+).
 
-Swipes now show a centered translucent grid HUD on the selected display. It marks
-the requested destination while switching, then reflects the confirmed position.
-The HUD also appears at grid edges, holds for 900 ms after the most recent swipe,
-and fades out over 160 ms. Its nonactivating panel ignores mouse events and cannot
-become key or main; it joins Spaces and supports full-screen auxiliary display.
-Settings → Space Switching → Show grid after swiping disables it. Reduce Motion
-removes the fade; Reduce Transparency uses a solid background. No capture is used.
+### HUD, bounce overlay, and UI
+- **Grid HUD (`SwipeGridOverlay`):** passive nonactivating panel (`canJoinAllSpaces`,
+  `fullScreenAuxiliary`) with smooth highlight transitions, full-screen app
+  badges, Reduce Motion / Reduce Transparency support, and an option to show on
+  every Space change (not only swipes).
+- **Edge Bounce (`BounceOverlayView`):** directional edge bounce in all four
+  directions (including horizontal), rendered on the active display, with
+  cancellable dismissal tasks (fixing the rapid-bounce timer race) and Reduce
+  Motion support.
 
-Adjacent navigation supports Instant, Quick, and Smooth animation. Nonadjacent
-navigation follows InstantSpaceSwitcher's `iss_switch_to_index`: send all required
-adjacent gestures synchronously, with velocity scaled by distance, then verify the
-final destination. Intermediate states may be observed during verification but
-are not deliberately waited on before posting the next gesture. Pending requests
-wait for the dispatched burst to land before posting another route. The UI shows
-observed active state rather than pretending the requested destination is active.
+## Verification (2026-12-03, MacBook arm64 macOS 26.2 / Xcode 26.6 / Swift 6.3.3)
 
-Timeouts, unexpected topology changes, overshoot, reversal, unavailable displays,
-and event creation failure stop navigation. Failed or partially landed bursts are
-not automatically resent, since the original events could still be in flight.
-Cancellation prevents further bursts; events already posted cannot be recalled.
-
-## User-reported runtime evidence
-
-- Accessibility setup worked after granting the rebuilt app access.
-- Clicking destination cells works.
-- The original sequential, verified-hop implementation flashed intervening
-  desktops on longer jumps (for example, 6 → 4).
-- The subsequent screenshot-cover workaround was glitchy and added latency.
-  It has been removed entirely, including capture APIs, permission polling,
-  settings, and UI. This build does not use Screen Recording.
-- The new burst implementation removes our per-hop delays but is still multiple
-  native gestures, not an atomic direct-to-Space API. Elimination of intermediate
-  frames remains unproven and must not be claimed from unit-test results.
-- The user reports swiping works well once underway, with some initial glitches.
-  Startup investigation is deferred at the user's request.
-
-## Verification
-
-- Debug arm64 Xcode build succeeded on macOS 26.2 / Swift 6.3.3.
-- Overlay-only AppKit harness passed on the desktop: foreground app preserved,
-  non-key/main and mouse passthrough flags checked, rapid repeated presentation
-  survived the earlier dismissal deadline, and final dismissal completed. Rendered
-  grid was visually inspected. Actual Space-transition/full-screen behavior of
-  the HUD still needs live validation.
-- 13 Swift tests passed for display-local topology, ghost filtering, grid routing,
-  layout reconciliation, one-burst jumps in both directions, intermediate
-  observations, partial-landing timeout, overshoot, queued reversal, post failure,
-  no-op navigation, topology changes, and cancellation.
-- Native C burst tests passed with CGEventPost replaced by a recorder. Checks
-  complete began/changed/ended sequences, event count, direction/velocity,
-  coordinates on a display left of the main display, and count bounds.
-- Local certificate signing is configured with `Grindow Local Development` in the
-  user keychain. Build using `sh Scripts/build-local.sh`; do not ad-hoc re-sign the
-  output. See `Scripts/LOCAL-SIGNING.md`. Two fresh builds passed with different
-  code hashes and identical certificate-backed designated requirements. The second
-  passed strict nested signature verification against the first build's identity.
-  The signed output is `build/Grindow.app`. After switching from the old ad-hoc
-  build, Accessibility needs one final grant; retention across later updates still
-  needs live confirmation.
+- `swift test`: 42 tests executed (41 passed, 1 skipped — no user touch recordings yet), 0 failures, 0 warnings.
+- `swiftc -typecheck Scripts/record-touches.swift`: passed.
+- `sh Scripts/test-native.sh`: native C burst, tag, direction, and mask tests passed.
+- `sh Scripts/build-local.sh`: signed arm64 Debug build (`build/Grindow.app`) succeeded with zero source warnings and `Grindow Local Development` identity (`codesign --verify --deep --strict`).
+- Universal (`arm64 x86_64`) unsigned Xcode build succeeded (`lipo -info` confirmed fat binary).
+- Live launch of signed `build/Grindow.app` on macOS 26.2 confirmed Accessibility trust, both `gesture detection tap started` and `Dock-control suppression tap started`, and debug swipe routing through the live pipeline.
+- All SwiftUI views (`MenuBarView`, `GridConfigView`, `SettingsView`, `SwipeGridOverlayView`, `BounceOverlayView`) were rendered offscreen to PNG in Dark and Light modes against the MacBook's live Spaces and visually inspected.
 
 Run checks:
 
 ```sh
 swift test
+swiftc -typecheck Scripts/record-touches.swift
 sh Scripts/test-native.sh
 sh Scripts/build-local.sh
 ```
 
-## Setup and remaining live checks
+## Remaining live hardware checks (requires unlocked desktop + physical trackpad)
 
-Grant Accessibility and turn off native three-finger Swipe between full-screen
-apps, Mission Control, and App Exposé (or assign them to four fingers). Grindow
-reads three-finger swipes from a listen-only gesture event tap (`NSTouch`s, public
-API only; adapted from Spaceman); it never blocks or alters native events.
-
-Retest 6 → 4 and longer row jumps for speed, destination accuracy, and intermediate
-flashing. Check all three monitors, including selected-display clicks when the
-pointer is on another monitor. The explicit event-coordinate routing is a local
-adaptation beyond upstream Strafe and still needs full validation.
-
-Full-screen entry/exit, minimizing/restoring, Desktop 1 navigation, and Brave redraw
-issues from the earlier direct-CGS backend are not yet proven fixed. Test rapid
-swipes/reversals, display disconnects, native Mission Control, and permission
-revocation. The macOS 27 payload branch is included but untested here; older macOS
-versions also require runtime compatibility testing.
-
-Desktop creation and vertical slide animations remain unimplemented. Grid rows
-are Grindow's navigation model; the underlying native transitions are horizontal.
+- Physical 3-finger swipes in all four directions (with native 3-finger gestures
+  both on via live suppression and moved to 4 fingers via the setup button).
+- Physical 4-finger Mission Control / App Exposé swipes passing through cleanly.
+- Live unlocked Space-switching timing across regular desktops and full-screen
+  apps, multi-monitor cursor routing, and Mission Control "+ New Desktop" click.
+- macOS 27 runtime validation (IOHID payload + WindowManager Mission Control).

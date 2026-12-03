@@ -1,17 +1,12 @@
 import Cocoa
+import Combine
 import SwiftUI
 import os
 
-/// Swipe handling trace, public so `log show` (and `grindow-vm log`) can read it.
+/// Swipe handling trace, public so `/usr/bin/log show` can read it.
 let swipeLog = Logger(subsystem: "com.grindow.app", category: "swipe")
 
 /// The main application delegate that coordinates all Grindow components.
-///
-/// Responsibilities:
-/// - Sets up the menu bar status item
-/// - Initializes and connects the gesture interceptor, space manager, and grid
-/// - Handles swipe events and translates them into space switches
-/// - Manages the settings and grid configuration windows
 @MainActor
 class AppDelegate: NSObject, NSApplicationDelegate {
 
@@ -19,9 +14,14 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     private let spaceManager = SpaceManager.shared
     private let gestureInterceptor = GestureInterceptor.shared
+    private let hotkeyManager = HotkeyManager.shared
     private let settings = AppSettings.shared
     private let spaceGrid = SpaceGrid()
     private let swipeOverlay = SwipeGridOverlayController()
+    private var cancellables = Set<AnyCancellable>()
+    /// Display captured when the current 3-finger touch gesture began, so an
+    /// external switch on another monitor mid-swipe cannot hijack its target display.
+    private var activeSwipeDisplayID: String?
 
     // MARK: - UI
 
@@ -38,6 +38,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         setupPopover()
         setupSpaceGrid()
         setupGestureInterceptor()
+        setupHotkeys()
         setupEventMonitor()
         showFirstRunGuideIfNeeded()
     }
@@ -46,6 +47,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         swipeOverlay.hide()
         spaceManager.cancelSwitching()
         gestureInterceptor.stop()
+        hotkeyManager.unregister()
     }
 
     // MARK: - Status Item
@@ -54,7 +56,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
 
         if let button = statusItem.button {
-            // Use a grid icon for the menu bar
             let image = NSImage(systemSymbolName: "square.grid.3x3", accessibilityDescription: "Grindow")
             image?.isTemplate = true
             button.image = image
@@ -67,7 +68,6 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func setupPopover() {
         popover = NSPopover()
-        popover.contentSize = NSSize(width: 280, height: 360)
         popover.behavior = .transient
         popover.animates = true
 
@@ -76,6 +76,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             spaceManager: spaceManager,
             settings: settings,
             gestureInterceptor: gestureInterceptor,
+            onSelectSpace: { [weak self] targetID in
+                guard let self else { return }
+                self.popover.close()
+                if self.spaceManager.switchToSpace(id: targetID),
+                   self.settings.showSwipeGrid,
+                   self.settings.showGridOnAllSpaceChanges {
+                    self.swipeOverlay.show(grid: self.spaceGrid, manager: self.spaceManager)
+                }
+            },
             onOpenSettings: { [weak self] in
                 self?.popover.close()
                 self?.openSettingsWindow()
@@ -89,7 +98,9 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             }
         )
 
-        popover.contentViewController = NSHostingController(rootView: menuBarView)
+        let controller = NSHostingController(rootView: menuBarView)
+        controller.sizingOptions = [.preferredContentSize]
+        popover.contentViewController = controller
     }
 
     @objc private func togglePopover() {
@@ -98,7 +109,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         if popover.isShown {
             popover.close()
         } else {
-            // Always show the latest state when opening.
+            spaceManager.clearStaleErrorIfResolved()
             syncGridToSystem()
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         }
@@ -118,10 +129,20 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func setupSpaceGrid() {
         spaceManager.onChange = { [weak self] in self?.rebuildGrid() }
+        spaceManager.onExternalSpaceChange = { [weak self] changedDisplayID in
+            guard let self,
+                  self.settings.isEnabled,
+                  self.settings.showSwipeGrid,
+                  self.settings.showGridOnAllSpaceChanges else { return }
+            self.spaceManager.selectDisplay(changedDisplayID)
+            self.rebuildGrid()
+            self.swipeOverlay.show(grid: self.spaceGrid, manager: self.spaceManager)
+        }
         rebuildGrid()
         settings.$gridRows.combineLatest(settings.$gridColumns)
             .debounce(for: .milliseconds(30), scheduler: DispatchQueue.main)
-            .sink { [weak self] _ in self?.rebuildGrid() }.store(in: &cancellables)
+            .sink { [weak self] _ in self?.rebuildGrid() }
+            .store(in: &cancellables)
     }
 
     private func syncGridToSystem() {
@@ -140,19 +161,28 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Gesture Interceptor
 
     private func setupGestureInterceptor() {
-        gestureInterceptor.onSwipe = { [weak self] direction in
-            self?.handleSwipe(direction: direction)
+        gestureInterceptor.onSwipe = { [weak self] direction, nativeDockPassedThrough in
+            self?.handleSwipe(direction: direction, nativeDockPassedThrough: nativeDockPassedThrough)
         }
 
-        gestureInterceptor.onGestureBegan = { [weak self] in self?.spaceManager.selectCursorDisplay() }
+        gestureInterceptor.onGestureBegan = { [weak self] in
+            guard let self else { return }
+            self.activeSwipeDisplayID = self.spaceManager.selectCursorDisplay() ?? self.spaceManager.selectedDisplayID
+        }
+
         #if DEBUG
         gestureInterceptor.startDebugSwipeInjection()
         #endif
+
         let permissions = AccessibilityHelper.shared
         permissions.startMonitoring()
         settings.$isEnabled.combineLatest(permissions.$isGranted)
-            .receive(on: DispatchQueue.main).sink { [weak self] enabled, granted in
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] enabled, granted in
                 guard let self else { return }
+                if granted {
+                    self.spaceManager.clearStaleErrorIfResolved()
+                }
                 if enabled && granted {
                     self.gestureInterceptor.start()
                 } else {
@@ -160,37 +190,98 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                     self.spaceManager.cancelSwitching()
                     self.swipeOverlay.hide()
                 }
-            }.store(in: &cancellables)
-        settings.$showSwipeGrid.sink { [weak self] show in
-            if !show { self?.swipeOverlay.hide() }
-        }.store(in: &cancellables)
+            }
+            .store(in: &cancellables)
+
+        settings.$showSwipeGrid
+            .sink { [weak self] show in
+                if !show { self?.swipeOverlay.hide() }
+            }
+            .store(in: &cancellables)
     }
 
-    private var cancellables = Set<AnyCancellable>()
+    // MARK: - Global Hotkeys
 
-    // MARK: - Swipe Handling
+    private func setupHotkeys() {
+        hotkeyManager.onDirection = { [weak self] direction in
+            guard let self, self.settings.isEnabled else { return }
+            let displayID = self.spaceManager.selectCursorDisplay() ?? self.spaceManager.selectedDisplayID
+            self.navigateGrid(direction: direction, source: "hotkey", displayID: displayID)
+        }
 
-    private func handleSwipe(direction: SwipeDirection) {
+        let permissions = AccessibilityHelper.shared
+        Publishers.CombineLatest4(
+            settings.$isEnabled,
+            settings.$hotkeysEnabled,
+            settings.$hotkeyModifiers,
+            permissions.$isGranted
+        )
+        .receive(on: DispatchQueue.main)
+        .sink { [weak self] enabled, hotkeysEnabled, preset, granted in
+            self?.hotkeyManager.apply(enabled: enabled && hotkeysEnabled && granted, preset: preset)
+        }
+        .store(in: &cancellables)
+    }
+
+    // MARK: - Swipe & Grid Navigation
+
+    private func handleSwipe(direction: SwipeDirection, nativeDockPassedThrough: Bool) {
         guard settings.isEnabled else {
             swipeLog.log("swipe \(String(describing: direction), privacy: .public): ignored, Grindow is disabled")
             return
         }
 
-        // macOS acts on its own three-finger swipes too; handling this one as
-        // well would switch Spaces twice.
-        if NativeTrackpadGestures.claims(direction) {
-            spaceManager.lastError = nativeGestureConflictMessage(for: direction)
+        let nativeStatus = NativeTrackpadGestures.currentStatus()
+        if nativeStatus.threeFingerDrag {
+            spaceManager.lastError = "Three-Finger Drag is enabled in Accessibility › Pointer Control and conflicts with three-finger swipes."
+            swipeLog.log("swipe \(String(describing: direction), privacy: .public): skipped, three-finger drag enabled")
+            return
+        }
+
+        // If macOS already received the native Dock swipe for THIS gesture,
+        // skip so we never switch Spaces twice.
+        if nativeDockPassedThrough {
+            swipeLog.log("swipe \(String(describing: direction), privacy: .public): skipped, macOS already received native Dock swipe")
+            return
+        }
+
+        // If the active Dock-control suppression tap is running, it suppresses macOS's
+        // native 3-finger horizontal (mode 2) and vertical Dock swipes. Only skip when
+        // horizontal is set to mode 1 ("Swipe between pages") or when the suppression
+        // tap is unavailable and macOS claims this axis.
+        let suppressionHandlesAxis: Bool
+        switch direction {
+        case .left, .right:
+            suppressionHandlesAxis = gestureInterceptor.isDockSuppressionActive && !nativeStatus.claimsHorizontalPageSwipe
+        case .up, .down:
+            suppressionHandlesAxis = gestureInterceptor.isDockSuppressionActive
+        }
+
+        let axisClaimed = (direction == .left || direction == .right)
+            ? nativeStatus.claimsHorizontalSwipes
+            : nativeStatus.claimsVerticalSwipes
+
+        if axisClaimed && !suppressionHandlesAxis {
+            spaceManager.lastError = nativeGestureConflictMessage(for: direction, status: nativeStatus)
             swipeLog.log("swipe \(String(describing: direction), privacy: .public): skipped, macOS also uses three-finger swipes on this axis")
             return
         }
 
-        // Refresh current position from active space
+        let targetDisplay = activeSwipeDisplayID
+        activeSwipeDisplayID = nil
+        navigateGrid(direction: direction, source: "swipe", displayID: targetDisplay)
+    }
+
+    private func navigateGrid(direction: SwipeDirection, source: String, displayID: String?) {
+        if let displayID {
+            spaceManager.selectDisplay(displayID)
+        }
         syncGridToSystem()
         // Repeated swipes route from the pending destination without falsely
         // marking it active in the UI before macOS confirms it.
         let navigationID = spaceManager.navigationSpaceID
         guard let current = spaceGrid.position(forSpaceID: navigationID) else {
-            swipeLog.log("swipe \(String(describing: direction), privacy: .public): Space \(navigationID) is not in the grid")
+            swipeLog.log("\(source, privacy: .public) \(String(describing: direction), privacy: .public): Space \(navigationID) is not in the grid")
             return
         }
 
@@ -201,66 +292,64 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         )
 
         if let targetPosition = target {
-            // Valid target — switch to it
             guard let id = spaceGrid.spaceID(at: targetPosition) else { return }
             guard spaceManager.switchToSpace(id: id) else {
-                swipeLog.log("swipe \(String(describing: direction), privacy: .public): \(current.row),\(current.column) -> \(targetPosition.row),\(targetPosition.column) refused: \(self.spaceManager.lastError ?? "", privacy: .public)")
+                swipeLog.log("\(source, privacy: .public) \(String(describing: direction), privacy: .public): \(current.row),\(current.column) -> \(targetPosition.row),\(targetPosition.column) refused: \(self.spaceManager.lastError ?? "", privacy: .public)")
                 return
             }
-            swipeLog.log("swipe \(String(describing: direction), privacy: .public): \(current.row),\(current.column) -> \(targetPosition.row),\(targetPosition.column)")
+            swipeLog.log("\(source, privacy: .public) \(String(describing: direction), privacy: .public): \(current.row),\(current.column) -> \(targetPosition.row),\(targetPosition.column)")
         } else {
-            swipeLog.log("swipe \(String(describing: direction), privacy: .public): \(current.row),\(current.column) at the edge (\(self.settings.edgeBehavior.rawValue, privacy: .public))")
-            // At the edge
+            swipeLog.log("\(source, privacy: .public) \(String(describing: direction), privacy: .public): \(current.row),\(current.column) at the edge (\(self.settings.edgeBehavior.rawValue, privacy: .public))")
             if settings.edgeBehavior == .bounce && settings.showBounceAnimation {
-                BounceOverlayController.shared.showBounce(direction: direction)
+                let targetScreen = spaceManager.screen(forDisplayUUID: spaceManager.selectedDisplayID)
+                BounceOverlayController.shared.showBounce(direction: direction, on: targetScreen)
             }
         }
+
         if settings.showSwipeGrid {
             swipeOverlay.show(grid: spaceGrid, manager: spaceManager)
         }
     }
 
-    private func nativeGestureConflictMessage(for direction: SwipeDirection) -> String {
+    private func nativeGestureConflictMessage(for direction: SwipeDirection, status: NativeTrackpadGestures.Status) -> String {
         switch direction {
         case .left, .right:
-            return "macOS also uses three-finger left/right swipes. In Trackpad settings, turn off \"Swipe between full-screen apps\" or set it to four fingers."
+            if status.claimsHorizontalPageSwipe {
+                return "macOS uses three-finger left/right for \"Swipe between pages\". Change it in Trackpad settings or click Move to 4 Fingers."
+            }
+            return "macOS also uses three-finger left/right swipes. In Trackpad settings, turn off \"Swipe between full-screen apps\" or move it to four fingers."
         case .up, .down:
-            return "macOS also uses three-finger up/down swipes. In Trackpad settings, turn off Mission Control and App Exposé or set them to four fingers."
+            return "macOS also uses three-finger up/down swipes. In Trackpad settings, turn off Mission Control and App Exposé or move them to four fingers."
         }
     }
 
     // MARK: - First-Run Guide
 
-    /// On first launch, prompt the user to disable macOS's built-in three-finger
-    /// gestures so Grindow's vertical-swipe handler isn't fighting Mission Control.
     private func showFirstRunGuideIfNeeded() {
         guard !settings.hasShownFirstRunGuide else { return }
 
-        // Defer so the menu bar item shows up first and the alert isn't presented
-        // before the rest of the UI is ready.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-            guard let self = self else { return }
+            guard let self else { return }
 
             let alert = NSAlert()
-            alert.messageText = "One quick setup step"
+            alert.messageText = "Welcome to Grindow"
             alert.informativeText = """
-            Grindow uses three-finger swipes to navigate the grid on the display under your pointer. \
-            macOS uses the same gesture for Mission Control and App Exposé by default, \
-            so they will fight each other until you turn the built-in versions off.
+            Grindow lets you navigate macOS Spaces in a 2D grid with three-finger swipes or keyboard shortcuts (\(self.settings.hotkeyModifiers.shortLabel)).
 
-            In System Settings → Trackpad → More Gestures, set \
-            "Swipe between full-screen apps", "Mission Control", and "App Exposé" to "Off" \
-            (or switch them to four fingers).
+            For the cleanest experience, move macOS's built-in Space switching, Mission Control, and App Exposé gestures to four fingers so they never compete with Grindow's three-finger swipes. You can restore your original settings anytime in Grindow Settings.
 
-            Enable Accessibility for Grindow in its Settings to allow Space switching.
+            Make sure Accessibility is enabled for Grindow in Settings.
             """
             alert.alertStyle = .informational
+            alert.addButton(withTitle: "Move macOS Gestures to 4 Fingers")
             alert.addButton(withTitle: "Open Trackpad Settings")
             alert.addButton(withTitle: "Later")
 
             NSApp.activate(ignoringOtherApps: true)
             let response = alert.runModal()
             if response == .alertFirstButtonReturn {
+                NativeTrackpadGestures.Coordinator.shared.moveNativeGesturesToFourFingers()
+            } else if response == .alertSecondButtonReturn {
                 let urls = [
                     "x-apple.systempreferences:com.apple.Trackpad-Settings.extension",
                     "x-apple.systempreferences:com.apple.preference.trackpad"
@@ -291,7 +380,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let window = NSWindow(contentViewController: hostingController)
         window.title = "Grindow Settings"
         window.styleMask = [.titled, .closable, .resizable]
-        window.setContentSize(NSSize(width: 480, height: 580))
+        window.setContentSize(NSSize(width: 520, height: 700))
         window.center()
         window.delegate = self
         window.makeKeyAndOrderFront(nil)
@@ -301,14 +390,13 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func openGridConfigWindow() {
+        syncGridToSystem()
+
         if let window = gridConfigWindow {
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             return
         }
-
-        // Refresh spaces before showing
-        spaceManager.refreshSpaces()
 
         let gridView = GridConfigView(
             spaceManager: spaceManager,
@@ -320,7 +408,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         let window = NSWindow(contentViewController: hostingController)
         window.title = "Grid Layout"
         window.styleMask = [.titled, .closable, .resizable]
-        window.setContentSize(NSSize(width: 560, height: 480))
+        window.setContentSize(NSSize(width: 600, height: 500))
         window.center()
         window.delegate = self
         window.makeKeyAndOrderFront(nil)
@@ -342,7 +430,3 @@ extension AppDelegate: NSWindowDelegate {
         }
     }
 }
-
-// MARK: - Combine import for sink
-
-import Combine
