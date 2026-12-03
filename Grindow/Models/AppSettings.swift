@@ -1,9 +1,38 @@
 import Foundation
+import ServiceManagement
 import SwiftUI
 
 enum TransitionSpeed: String, CaseIterable {
     case instant, quick, smooth
     var rampNanoseconds: UInt64 { self == .smooth ? 60_000_000 : 30_000_000 }
+}
+
+/// Modifier key presets for global arrow-key grid navigation (Carbon hotkeys).
+enum HotkeyModifierPreset: String, CaseIterable, Identifiable {
+    case controlOption = "controlOption"
+    case controlShift = "controlShift"
+    case optionShift = "optionShift"
+    case controlOptionShift = "controlOptionShift"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .controlOption: return "⌃⌥ + Arrow Keys"
+        case .controlShift: return "⌃⇧ + Arrow Keys"
+        case .optionShift: return "⌥⇧ + Arrow Keys"
+        case .controlOptionShift: return "⌃⌥⇧ + Arrow Keys"
+        }
+    }
+
+    var shortLabel: String {
+        switch self {
+        case .controlOption: return "⌃⌥↑↓←→"
+        case .controlShift: return "⌃⇧↑↓←→"
+        case .optionShift: return "⌥⇧↑↓←→"
+        case .controlOptionShift: return "⌃⌥⇧↑↓←→"
+        }
+    }
 }
 
 /// Persisted user preferences for Grindow.
@@ -63,6 +92,9 @@ class AppSettings: ObservableObject {
     }
 
     private let defaults = UserDefaults.standard
+    private var isSyncingLaunchAtLogin = true
+
+    @Published private(set) var launchAtLoginStatusNote: String?
 
     private enum Keys {
         static let edgeBehavior = "edgeBehavior"
@@ -74,6 +106,10 @@ class AppSettings: ObservableObject {
         static let showBounceAnimation = "showBounceAnimation"
         static let invertSwipes = "invertSwipes"
         static let showSwipeGrid = "showSwipeGrid"
+        static let showGridOnAllSpaceChanges = "showGridOnAllSpaceChanges"
+        static let stayOnEmptyDesktops = "stayOnEmptyDesktops"
+        static let hotkeysEnabled = "hotkeysEnabled"
+        static let hotkeyModifiers = "hotkeyModifiers"
         static let spaceNames = "spaceNames"
         static let hasShownFirstRunGuide = "hasShownFirstRunGuide"
     }
@@ -103,7 +139,11 @@ class AppSettings: ObservableObject {
     }
 
     @Published var launchAtLogin: Bool {
-        didSet { defaults.set(launchAtLogin, forKey: Keys.launchAtLogin) }
+        didSet {
+            defaults.set(launchAtLogin, forKey: Keys.launchAtLogin)
+            guard !isSyncingLaunchAtLogin else { return }
+            applyLaunchAtLogin(launchAtLogin)
+        }
     }
 
     @Published var showBounceAnimation: Bool {
@@ -116,6 +156,23 @@ class AppSettings: ObservableObject {
 
     @Published var showSwipeGrid: Bool {
         didSet { defaults.set(showSwipeGrid, forKey: Keys.showSwipeGrid) }
+    }
+
+    @Published var showGridOnAllSpaceChanges: Bool {
+        didSet { defaults.set(showGridOnAllSpaceChanges, forKey: Keys.showGridOnAllSpaceChanges) }
+    }
+
+    /// Keeps macOS from yanking focus back to another Space when landing on an empty desktop.
+    @Published var stayOnEmptyDesktops: Bool {
+        didSet { defaults.set(stayOnEmptyDesktops, forKey: Keys.stayOnEmptyDesktops) }
+    }
+
+    @Published var hotkeysEnabled: Bool {
+        didSet { defaults.set(hotkeysEnabled, forKey: Keys.hotkeysEnabled) }
+    }
+
+    @Published var hotkeyModifiers: HotkeyModifierPreset {
+        didSet { defaults.set(hotkeyModifiers.rawValue, forKey: Keys.hotkeyModifiers) }
     }
 
     @Published var hasShownFirstRunGuide: Bool {
@@ -132,16 +189,20 @@ class AppSettings: ObservableObject {
     }
 
     private init() {
-
         let edgeRaw = defaults.string(forKey: Keys.edgeBehavior) ?? EdgeBehavior.stop.rawValue
         self.edgeBehavior = EdgeBehavior(rawValue: edgeRaw) ?? .stop
         self.gridRows = defaults.object(forKey: Keys.gridRows) as? Int ?? 2
         self.gridColumns = defaults.object(forKey: Keys.gridColumns) as? Int ?? 3
         self.isEnabled = defaults.object(forKey: Keys.isEnabled) as? Bool ?? true
-        self.launchAtLogin = defaults.object(forKey: Keys.launchAtLogin) as? Bool ?? false
+        self.launchAtLogin = Self.initialLaunchAtLogin(defaults: defaults).enabled
+        self.launchAtLoginStatusNote = Self.initialLaunchAtLogin(defaults: defaults).note
         self.showBounceAnimation = defaults.object(forKey: Keys.showBounceAnimation) as? Bool ?? true
         self.invertSwipes = defaults.object(forKey: Keys.invertSwipes) as? Bool ?? true
         self.showSwipeGrid = defaults.object(forKey: Keys.showSwipeGrid) as? Bool ?? true
+        self.showGridOnAllSpaceChanges = defaults.object(forKey: Keys.showGridOnAllSpaceChanges) as? Bool ?? true
+        self.stayOnEmptyDesktops = defaults.object(forKey: Keys.stayOnEmptyDesktops) as? Bool ?? true
+        self.hotkeysEnabled = defaults.object(forKey: Keys.hotkeysEnabled) as? Bool ?? true
+        self.hotkeyModifiers = HotkeyModifierPreset(rawValue: defaults.string(forKey: Keys.hotkeyModifiers) ?? "") ?? .controlOption
         self.hasShownFirstRunGuide = defaults.object(forKey: Keys.hasShownFirstRunGuide) as? Bool ?? false
 
         if let data = defaults.data(forKey: Keys.gridLayout),
@@ -163,6 +224,7 @@ class AppSettings: ObservableObject {
         if let data = defaults.data(forKey: "displayLayoutColumns"),
            let columns = try? JSONDecoder().decode([String: Int].self, from: data) { displayLayoutColumns = columns }
 
+        isSyncingLaunchAtLogin = false
     }
 
     func resetToDefaults() {
@@ -177,9 +239,69 @@ class AppSettings: ObservableObject {
         showBounceAnimation = true
         invertSwipes = true
         showSwipeGrid = true
+        showGridOnAllSpaceChanges = true
+        stayOnEmptyDesktops = true
+        hotkeysEnabled = true
+        hotkeyModifiers = .controlOption
         hasShownFirstRunGuide = false
         gridLayout = []
         spaceNames = [:]
+    }
+
+    // MARK: - Launch at Login (SMAppService)
+
+    private static var isRunningAsAppBundle: Bool {
+        Bundle.main.bundleURL.pathExtension == "app"
+    }
+
+    private static func initialLaunchAtLogin(defaults: UserDefaults) -> (enabled: Bool, note: String?) {
+        guard isRunningAsAppBundle else {
+            return (defaults.object(forKey: Keys.launchAtLogin) as? Bool ?? false, nil)
+        }
+        switch SMAppService.mainApp.status {
+        case .enabled:
+            return (true, nil)
+        case .requiresApproval:
+            return (true, "Approval required in System Settings › General › Login Items.")
+        case .notRegistered, .notFound:
+            return (false, nil)
+        @unknown default:
+            return (false, nil)
+        }
+    }
+
+    func refreshLaunchAtLoginStatus() {
+        let live = Self.initialLaunchAtLogin(defaults: defaults)
+        isSyncingLaunchAtLogin = true
+        launchAtLogin = live.enabled
+        launchAtLoginStatusNote = live.note
+        isSyncingLaunchAtLogin = false
+    }
+
+    private func applyLaunchAtLogin(_ enabled: Bool) {
+        guard Self.isRunningAsAppBundle else { return }
+        var failureNote: String?
+        do {
+            let status = SMAppService.mainApp.status
+            if enabled {
+                if status != .enabled {
+                    try SMAppService.mainApp.register()
+                }
+            } else {
+                // Unregister both active and pending-approval registrations.
+                if status == .enabled || status == .requiresApproval {
+                    try SMAppService.mainApp.unregister()
+                }
+            }
+        } catch {
+            failureNote = error.localizedDescription
+        }
+
+        let live = Self.initialLaunchAtLogin(defaults: defaults)
+        isSyncingLaunchAtLogin = true
+        launchAtLogin = live.enabled
+        launchAtLoginStatusNote = failureNote ?? live.note
+        isSyncingLaunchAtLogin = false
     }
 
     // MARK: - Per-space names

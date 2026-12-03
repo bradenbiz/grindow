@@ -28,6 +28,10 @@
 		F10000000000000000000001 /* ThreeFingerSwipeRecognizer.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000001 /* ThreeFingerSwipeRecognizer.swift */; };
 		F10000000000000000000002 /* StableTouchIDs.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000002 /* StableTouchIDs.swift */; };
 		F10000000000000000000003 /* NativeTrackpadGestures.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000003 /* NativeTrackpadGestures.swift */; };
+		F10000000000000000000004 /* TouchFilter.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000004 /* TouchFilter.swift */; };
+		F10000000000000000000005 /* HotkeyManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000005 /* HotkeyManager.swift */; };
+		F10000000000000000000006 /* MissionControlHelper.swift in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000006 /* MissionControlHelper.swift */; };
+		F10000000000000000000007 /* ObjCExceptionCatcher.m in Sources */ = {isa = PBXBuildFile; fileRef = F20000000000000000000007 /* ObjCExceptionCatcher.m */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -55,6 +59,10 @@
 		F20000000000000000000001 /* ThreeFingerSwipeRecognizer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ThreeFingerSwipeRecognizer.swift; sourceTree = "<group>"; };
 		F20000000000000000000002 /* StableTouchIDs.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = StableTouchIDs.swift; sourceTree = "<group>"; };
 		F20000000000000000000003 /* NativeTrackpadGestures.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NativeTrackpadGestures.swift; sourceTree = "<group>"; };
+		F20000000000000000000004 /* TouchFilter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TouchFilter.swift; sourceTree = "<group>"; };
+		F20000000000000000000005 /* HotkeyManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HotkeyManager.swift; sourceTree = "<group>"; };
+		F20000000000000000000006 /* MissionControlHelper.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MissionControlHelper.swift; sourceTree = "<group>"; };
+		F20000000000000000000007 /* ObjCExceptionCatcher.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = ObjCExceptionCatcher.m; sourceTree = "<group>"; };
 		E20000000000000000000001 /* Signing.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = "Config/Signing.xcconfig"; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -105,6 +113,7 @@
 				A20000040000000000000004 /* AppSettings.swift */,
 				F20000000000000000000001 /* ThreeFingerSwipeRecognizer.swift */,
 				F20000000000000000000002 /* StableTouchIDs.swift */,
+				F20000000000000000000004 /* TouchFilter.swift */,
 			);
 			path = Models;
 			sourceTree = "<group>";
@@ -114,6 +123,9 @@
 			children = (
 				A20000050000000000000005 /* GestureInterceptor.swift */,
 				F20000000000000000000003 /* NativeTrackpadGestures.swift */,
+				F20000000000000000000005 /* HotkeyManager.swift */,
+				F20000000000000000000006 /* MissionControlHelper.swift */,
+				F20000000000000000000007 /* ObjCExceptionCatcher.m */,
 				A20000060000000000000006 /* SpaceManager.swift */,
 				A20000070000000000000007 /* AccessibilityHelper.swift */,
 			);
@@ -220,8 +232,12 @@
 				A10000040000000000000004 /* AppSettings.swift in Sources */,
 				F10000000000000000000001 /* ThreeFingerSwipeRecognizer.swift in Sources */,
 				F10000000000000000000002 /* StableTouchIDs.swift in Sources */,
+				F10000000000000000000004 /* TouchFilter.swift in Sources */,
 				A10000050000000000000005 /* GestureInterceptor.swift in Sources */,
 				F10000000000000000000003 /* NativeTrackpadGestures.swift in Sources */,
+				F10000000000000000000005 /* HotkeyManager.swift in Sources */,
+				F10000000000000000000006 /* MissionControlHelper.swift in Sources */,
+				F10000000000000000000007 /* ObjCExceptionCatcher.m in Sources */,
 				A10000060000000000000006 /* SpaceManager.swift in Sources */,
 				A10000070000000000000007 /* AccessibilityHelper.swift in Sources */,
 				A10000080000000000000008 /* MenuBarView.swift in Sources */,

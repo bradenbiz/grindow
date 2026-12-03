@@ -48,7 +48,11 @@ typedef CF_ENUM(uint8_t, CGSGesturePhase) {
 
 typedef CF_ENUM(uint16_t, CGGestureMotion) {
     kCGGestureMotionHorizontal = 1,
+    kCGGestureMotionVertical   = 2,
 };
+
+// Tag written into kCGEventSourceUserData on Grindow's synthetic events ('GRND').
+static const int64_t kGrindowSyntheticEventTag = 0x47524E44;
 
 // --- Weak-imported CGS symbols for space topology (SPEC §1.1) -------------
 typedef int32_t  CGSConnectionID;
@@ -57,6 +61,7 @@ extern CFArrayRef  CGSCopyManagedDisplaySpaces(CGSConnectionID connection, CFStr
 extern CFStringRef CGSCopyActiveMenuBarDisplayIdentifier(CGSConnectionID connection) __attribute__((weak_import));
 extern CGSConnectionID CGSMainConnectionID(void) __attribute__((weak_import));
 extern CGSSpaceID  CGSGetActiveSpace(CGSConnectionID connection) __attribute__((weak_import));
+extern CFArrayRef  CGSCopySpacesForWindows(CGSConnectionID connection, int selector, CFArrayRef windowIDs) __attribute__((weak_import));
 
 bool strafe_cgs_available(void) {
     return (&CGSMainConnectionID != NULL) &&
@@ -70,13 +75,44 @@ bool strafe_uses_iohid_payload(void) {
     return false;
 }
 
+// Whether "Natural scrolling" is on (System Settings > Trackpad > Scroll &
+// Zoom). An absent key means the macOS default, which is on. Read at post time,
+// not cached, so toggling the setting takes effect without relaunching.
+static bool natural_scrolling_enabled(void) {
+    CFPropertyListRef value = CFPreferencesCopyAppValue(
+        CFSTR("com.apple.swipescrolldirection"), kCFPreferencesAnyApplication);
+    if (!value) { return true; }
+    bool enabled = true;
+    if (CFGetTypeID(value) == CFBooleanGetTypeID()) {
+        enabled = CFBooleanGetValue((CFBooleanRef)value);
+    } else if (CFGetTypeID(value) == CFNumberGetTypeID()) {
+        int number = 1;
+        CFNumberGetValue((CFNumberRef)value, kCFNumberIntType, &number);
+        enabled = number != 0;
+    }
+    CFRelease(value);
+    return enabled;
+}
+
+bool strafe_posted_sign_reversed(void) {
+    return strafe_uses_iohid_payload() && natural_scrolling_enabled();
+}
+
+int64_t strafe_synthetic_event_tag(void) {
+    return kGrindowSyntheticEventTag;
+}
+
+int64_t strafe_event_source_user_data(CGEventRef event) {
+    return CGEventGetIntegerValueField(event, kCGEventSourceUserData);
+}
+
 // One phase of a horizontal dock swipe, with progress and velocity supplied by
 // the caller. Every field the WindowServer reads is set here; the two callers
 // below differ only in the numbers they hand it.
 static bool post_dock_swipe_shaped(CGSGesturePhase phase, double progress, double velocity, CGPoint location) {
     const bool augmented = strafe_uses_iohid_payload();
     // Keep the caller-facing sign stable: positive means the Space on the right.
-    if (augmented) { progress = -progress; velocity = -velocity; }
+    if (strafe_posted_sign_reversed()) { progress = -progress; velocity = -velocity; }
     CGEventRef ev = CGEventCreate(NULL);
     if (!ev) { return false; }
     CGEventSetIntegerValueField(ev, kCGSEventTypeField,            kCGSEventDockControl);
@@ -98,7 +134,10 @@ static bool post_dock_swipe_shaped(CGSGesturePhase phase, double progress, doubl
         companion = CGEventCreate(NULL);
         if (!companion) { CFRelease(ev); return false; }
         CGEventSetIntegerValueField(companion, kCGSEventTypeField, kCGSEventGesture);
+        CGEventSetIntegerValueField(companion, kCGEventSourceUserData, kGrindowSyntheticEventTag);
     }
+    // Tag after augmentation because CGEventCreateFromData drops user-data.
+    CGEventSetIntegerValueField(ev, kCGEventSourceUserData, kGrindowSyntheticEventTag);
     CGEventSetLocation(ev, location);
     CGEventPost(kCGSessionEventTap, ev);
     if (companion) {
@@ -112,11 +151,11 @@ static bool post_dock_swipe_shaped(CGSGesturePhase phase, double progress, doubl
 
 static bool post_dock_swipe(CGSGesturePhase phase, StrafeDirection direction, double velocity, CGPoint location) {
     const bool isRight = (direction == StrafeDirectionRight);
-    // Keep travel visually negligible. Full travel (1.0) switches on macOS 27
-    // but can still animate a slide. 1e-4 also survives conversion
-    // to the IOHID payload's signed 16.16 value without losing direction.
+    // Avoid FLT_TRUE_MIN: float32 subnormals can flush to zero on Apple Silicon
+    // and lose direction. On macOS 27, 0.1 avoids black landings (1e-4 caused
+    // blank surfaces on 27.0.1) while the high velocity still commits in one frame.
     const bool augmented = strafe_uses_iohid_payload();
-    const double magnitude = augmented ? 1e-4 : (double)FLT_TRUE_MIN;
+    const double magnitude = augmented ? 0.1 : 1e-4;
     const double progress = isRight ? magnitude : -magnitude;
 
     // Velocity of gesture based on speed setting.
@@ -290,8 +329,11 @@ int64_t strafe_event_source_pid(CGEventRef event) {
     return CGEventGetIntegerValueField(event, kCGEventSourceUnixProcessID);
 }
 
+// Direction of a REAL (pid 0) gesture from the sign of field 124/129: positive
+// means the Space on the right, on every macOS version and with Natural
+// scrolling on or off.
 bool strafe_event_moves_right(double progressOrVelocity) {
-    return strafe_uses_iohid_payload() ? progressOrVelocity < 0 : progressOrVelocity > 0;
+    return progressOrVelocity > 0;
 }
 
 void strafe_clear_swipe_motion(CGEventRef event) {
@@ -305,6 +347,7 @@ int64_t strafe_cgs_event_dock_control(void)    { return kCGSEventDockControl; }
 int64_t strafe_cgs_event_gesture(void)         { return kCGSEventGesture; }
 int64_t strafe_iohid_event_dock_swipe(void)    { return kIOHIDEventTypeDockSwipe; }
 int64_t strafe_gesture_motion_horizontal(void) { return kCGGestureMotionHorizontal; }
+int64_t strafe_gesture_motion_vertical(void)   { return kCGGestureMotionVertical; }
 int64_t strafe_gesture_phase_began(void)       { return kCGSGesturePhaseBegan; }
 int64_t strafe_gesture_phase_changed(void)     { return kCGSGesturePhaseChanged; }
 int64_t strafe_gesture_phase_ended(void)       { return kCGSGesturePhaseEnded; }
@@ -349,6 +392,10 @@ uint64_t strafe_tap_event_mask(void) {
     return (1ULL << kCGSEventGesture) | (1ULL << kCGSEventDockControl);
 }
 
+uint64_t strafe_dock_control_tap_mask(void) {
+    return (1ULL << kCGSEventDockControl);
+}
+
 // --- Overlay / Exposé detection (SPEC §2.5) -------------------------------
 // Heuristic: count Dock-owned windows at layers 18 and 20.
 bool strafe_is_expose_active(void) {
@@ -386,4 +433,54 @@ bool strafe_is_expose_active(void) {
         if (layer20Count > 0) { return true; }
     }
     return false;
+}
+
+bool strafe_space_has_windows(uint64_t spaceID) {
+    if (spaceID == 0 || (&CGSMainConnectionID == NULL) || (&CGSCopySpacesForWindows == NULL)) {
+        return true;
+    }
+    CFArrayRef windows = CGWindowListCopyWindowInfo(
+        kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+    if (!windows) { return true; }
+
+    CFIndex count = CFArrayGetCount(windows);
+    CFMutableArrayRef windowIDs = CFArrayCreateMutable(kCFAllocatorDefault, count, &kCFTypeArrayCallBacks);
+    if (!windowIDs) {
+        CFRelease(windows);
+        return true;
+    }
+    for (CFIndex i = 0; i < count; i++) {
+        CFDictionaryRef win = (CFDictionaryRef)CFArrayGetValueAtIndex(windows, i);
+        if (!win) { continue; }
+        CFNumberRef layerNum = (CFNumberRef)CFDictionaryGetValue(win, kCGWindowLayer);
+        int layer = -1;
+        if (!layerNum || !CFNumberGetValue(layerNum, kCFNumberIntType, &layer) || layer != 0) {
+            continue;
+        }
+        CFNumberRef num = (CFNumberRef)CFDictionaryGetValue(win, kCGWindowNumber);
+        if (num) { CFArrayAppendValue(windowIDs, num); }
+    }
+    CFRelease(windows);
+
+    if (CFArrayGetCount(windowIDs) == 0) {
+        CFRelease(windowIDs);
+        return false;
+    }
+
+    CFArrayRef spaces = CGSCopySpacesForWindows(CGSMainConnectionID(), 0x7, windowIDs);
+    CFRelease(windowIDs);
+    if (!spaces) { return true; }
+
+    bool found = false;
+    CFIndex spaceCount = CFArrayGetCount(spaces);
+    for (CFIndex i = 0; i < spaceCount; i++) {
+        CFNumberRef sidNum = (CFNumberRef)CFArrayGetValueAtIndex(spaces, i);
+        uint64_t sid = 0;
+        if (sidNum && CFNumberGetValue(sidNum, kCFNumberSInt64Type, &sid) && sid == spaceID) {
+            found = true;
+            break;
+        }
+    }
+    CFRelease(spaces);
+    return found;
 }
