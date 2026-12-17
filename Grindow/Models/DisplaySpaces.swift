@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 
 struct SpaceInfo: Identifiable, Equatable {
@@ -11,6 +12,9 @@ struct SpaceInfo: Identifiable, Equatable {
     var number: Int = 0
     /// Detected app name(s) for full-screen Spaces (from `TileLayoutManager.TileSpaces`), if available.
     var appName: String? = nil
+    /// The WindowServer's numeric ID is only useful in the current login.
+    var spaceUUID: String? = nil
+    var appBundleIDs: [String] = []
 
     enum SpaceType: Int {
         case desktop = 0, fullscreen = 4, unknown = -1
@@ -59,55 +63,91 @@ struct DisplaySpaces: Identifiable, Equatable {
     let spaces: [SpaceInfo]
     let currentSpaceID: UInt64
 
-    /// Extracts app name(s) from a full-screen Space's `TileLayoutManager.TileSpaces` entries.
-    static func extractFullScreenAppName(from entry: [String: Any]) -> String? {
-        guard let tileManager = entry["TileLayoutManager"] as? [String: Any],
-              let tileSpaces = tileManager["TileSpaces"] as? [[String: Any]] else {
-            return nil
+    /// Extracts app name(s) from a full-screen Space's `TileLayoutManager.TileSpaces` entries,
+    /// falling back to `NSRunningApplication(processIdentifier:)` on tile/space `pid` when
+    /// macOS omits `appName` (e.g. without Screen Recording permission).
+    static func extractFullScreenAppName(
+        from entry: [String: Any],
+        resolveAppName: (pid_t) -> String? = { pid in
+            NSRunningApplication(processIdentifier: pid)?.localizedName
         }
+    ) -> String? {
         var names: [String] = []
-        for tile in tileSpaces {
-            if let raw = (tile["appName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !raw.isEmpty,
-               !names.contains(raw) {
-                names.append(raw)
+        func appendName(_ raw: String?) {
+            guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !trimmed.isEmpty,
+                  !names.contains(trimmed) else { return }
+            names.append(trimmed)
+        }
+
+        if let tileManager = entry["TileLayoutManager"] as? [String: Any],
+           let tileSpaces = tileManager["TileSpaces"] as? [[String: Any]] {
+            for tile in tileSpaces {
+                if let appName = tile["appName"] as? String, !appName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    appendName(appName)
+                } else if let pid = (tile["pid"] as? NSNumber)?.int32Value, pid > 0 {
+                    appendName(resolveAppName(pid))
+                }
             }
         }
+
+        if names.isEmpty, let pid = (entry["pid"] as? NSNumber)?.int32Value, pid > 0 {
+            appendName(resolveAppName(pid))
+        }
+
         guard !names.isEmpty else { return nil }
         return names.joined(separator: " · ")
     }
 
     /// No global active-space fallback: another monitor's active Space is not ours.
-    static func parse(_ roster: [[String: Any]], connected: [String: String], mainDisplayID: String) -> [DisplaySpaces] {
+    static func parse(
+        _ roster: [[String: Any]],
+        connected: [String: String],
+        mainDisplayID: String,
+        resolveBundleID: ((pid_t) -> String?)? = nil,
+        resolveAppName: (pid_t) -> String? = { pid in
+            NSRunningApplication(processIdentifier: pid)?.localizedName
+        }
+    ) -> [DisplaySpaces] {
         roster.compactMap { display in
             guard let rawID = display["Display Identifier"] as? String else { return nil }
             let id = rawID == "Main" ? mainDisplayID : rawID
             guard let name = connected[id], let entries = display["Spaces"] as? [[String: Any]] else { return nil }
             var counts: [SpaceInfo.SpaceType: Int] = [:]
-            let spaces = entries.compactMap { entry -> SpaceInfo? in
+            var spaces: [SpaceInfo] = []
+            for entry in entries {
                 guard let sid = (entry["ManagedSpaceID"] as? NSNumber ?? entry["id64"] as? NSNumber)?.uint64Value,
-                      let rawType = entry["type"] as? Int, rawType == 0 || rawType == 4 else { return nil }
+                      sid != 0, let rawType = entry["type"] as? Int, rawType == 0 || rawType == 4 else { continue }
                 let type = SpaceInfo.SpaceType(rawValue: rawType)!
-                let appName = type == .fullscreen ? extractFullScreenAppName(from: entry) : nil
-                return SpaceInfo(id: sid, index: 0, type: type, displayUUID: id, label: "", appName: appName)
-            }.enumerated().map { index, space -> SpaceInfo in
-                let number = (counts[space.type] ?? 0) + 1
-                counts[space.type] = number
-                let defaultLabel: String
-                if space.type == .fullscreen {
-                    defaultLabel = space.appName ?? "Full Screen \(number)"
-                } else {
-                    defaultLabel = "Desktop \(number)"
+                let appName = type == .fullscreen
+                    ? extractFullScreenAppName(from: entry, resolveAppName: resolveAppName)
+                    : nil
+                var bundles: [String] = []
+                if type == .fullscreen, let resolveBundleID {
+                    let manager = entry["TileLayoutManager"] as? [String: Any]
+                    let tiles = manager?["TileSpaces"] as? [[String: Any]] ?? []
+                    func bundle(_ item: [String: Any]) -> String? {
+                        guard let pid = (item["pid"] as? NSNumber)?.int32Value, pid > 0 else { return nil }
+                        return resolveBundleID(pid)
+                    }
+                    // Never mistake one half of a Split View for a standalone app.
+                    bundles = tiles.compactMap(bundle).sorted()
+                    if bundles.count != tiles.count { bundles = [] }
+                    if tiles.count <= 1, bundles.isEmpty, let owner = bundle(entry) { bundles = [owner] }
                 }
-                return SpaceInfo(
-                    id: space.id,
-                    index: index,
-                    type: space.type,
+                let number = (counts[type] ?? 0) + 1
+                counts[type] = number
+                spaces.append(SpaceInfo(
+                    id: sid,
+                    index: spaces.count,
+                    type: type,
                     displayUUID: id,
-                    label: defaultLabel,
+                    label: type == .fullscreen ? appName ?? "Full Screen \(number)" : "Desktop \(number)",
                     number: number,
-                    appName: space.appName
-                )
+                    appName: appName,
+                    spaceUUID: (entry["uuid"] as? String).flatMap { $0.isEmpty ? nil : $0.uppercased() },
+                    appBundleIDs: bundles
+                ))
             }
             let current = display["Current Space"] as? [String: Any]
             let currentID = (current?["ManagedSpaceID"] as? NSNumber ?? current?["id64"] as? NSNumber)?.uint64Value ?? 0

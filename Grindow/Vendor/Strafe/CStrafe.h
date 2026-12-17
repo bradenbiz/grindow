@@ -35,6 +35,10 @@ typedef struct {
 // topology can't be read (bounds guard degrades) but synthesis still works.
 bool strafe_cgs_available(void);
 
+// Optional app-owned overlay. Falls back to ordinary AppKit windows if unavailable.
+void strafe_pin_overlay_window(CGWindowID window);
+void strafe_destroy_overlay_space(void);
+
 // Runtime OS capability; macOS 27 requires augmented synthetic gestures.
 bool strafe_uses_iohid_payload(void);
 // True when posted horizontal progress/velocity must be negated: macOS 27 with

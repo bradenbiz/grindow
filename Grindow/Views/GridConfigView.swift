@@ -32,11 +32,13 @@ struct GridConfigView: View {
                 Text(error)
                     .font(.caption)
                     .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             legendSection
+                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(20)
-        .frame(minWidth: 540, minHeight: 440)
+        .frame(minWidth: 540, minHeight: 480)
         .alert(
             "Rename Space",
             isPresented: Binding(
@@ -112,16 +114,18 @@ struct GridConfigView: View {
     // MARK: - Grid
 
     private var gridView: some View {
-        VStack(spacing: 6) {
-            ForEach(0..<spaceGrid.rows, id: \.self) { row in
-                HStack(spacing: 6) {
-                    ForEach(0..<spaceGrid.columns, id: \.self) { col in
-                        gridCell(row: row, col: col)
+        ScrollView(.vertical, showsIndicators: false) {
+            VStack(spacing: 6) {
+                ForEach(0..<spaceGrid.rows, id: \.self) { row in
+                    HStack(spacing: 6) {
+                        ForEach(0..<spaceGrid.columns, id: \.self) { col in
+                            gridCell(row: row, col: col)
+                        }
                     }
                 }
             }
+            .padding(12)
         }
-        .padding(12)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
@@ -299,7 +303,8 @@ struct GridConfigView: View {
         spaceGrid.arrange(spaceIDs: spaceIDs, rows: settings.gridRows, columns: settings.gridColumns)
         let activeID = spaceManager.getActiveSpaceID()
         spaceGrid.updateCurrentPosition(forSpaceID: activeID)
-        settings.saveLayout(spaceGrid.grid, for: spaceManager.selectedDisplayID)
+        settings.saveLayout(spaceGrid.grid, for: spaceManager.selectedDisplayID, autoArrange: true)
+        spaceManager.onChange?()
     }
 
     private func handleDrop(providers: [NSItemProvider], at position: GridPosition) -> Bool {
@@ -318,6 +323,7 @@ struct GridConfigView: View {
                         if spaceGrid.spaceID(at: pos) == sourceID {
                             spaceGrid.moveSpace(from: pos, to: position)
                             settings.saveLayout(spaceGrid.grid, for: spaceManager.selectedDisplayID)
+                            spaceManager.onChange?()
                             return
                         }
                     }

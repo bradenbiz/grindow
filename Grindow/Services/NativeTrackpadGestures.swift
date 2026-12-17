@@ -241,6 +241,7 @@ enum NativeTrackpadGestures {
                 if !writeExactUserDomainValue(domain: domain, key: "TrackpadFourFingerHorizSwipeGesture", value: NSNumber(value: 2)) { allSucceeded = false }
                 if !writeExactUserDomainValue(domain: domain, key: "TrackpadFourFingerVertSwipeGesture", value: NSNumber(value: 2)) { allSucceeded = false }
             }
+            if !activateTrackpadSettings() { allSucceeded = false }
             restartDock()
             Task { @MainActor in completion(allSucceeded) }
         }
@@ -263,9 +264,10 @@ enum NativeTrackpadGestures {
             )
 
             if ok {
+                let activated = activateTrackpadSettings()
                 restartDock()
-                let cleared = clearBackup()
-                Task { @MainActor in completion(cleared) }
+                let cleared = activated ? clearBackup() : false
+                Task { @MainActor in completion(activated && cleared) }
             } else {
                 Task { @MainActor in completion(false) }
             }
@@ -431,6 +433,25 @@ enum NativeTrackpadGestures {
         if let boolVal = value as? Bool { return boolVal }
         if let numVal = value as? NSNumber { return numVal.boolValue }
         return defaultValue
+    }
+
+    /// Pushes updated trackpad gesture preferences into WindowServer/HID immediately
+    /// (just writing the plist + restarting Dock leaves the live multitouch driver stale).
+    private static func activateTrackpadSettings() -> Bool {
+        let toolPath = "/System/Library/PrivateFrameworks/SystemAdministration.framework/Resources/activateSettings"
+        guard FileManager.default.isExecutableFile(atPath: toolPath) else { return true }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: toolPath)
+        process.arguments = ["-u"]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+            process.waitUntilExit()
+            return process.terminationStatus == 0
+        } catch {
+            return false
+        }
     }
 
     private static func restartDock() {

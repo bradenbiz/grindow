@@ -13,6 +13,7 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <float.h>
 #include <string.h>
+#include <unistd.h>
 
 // --- Private CGEventField indices (SPEC §1.2) -----------------------------
 static const CGEventField kCGSEventTypeField           = (CGEventField)55;   // private CGSEventType selector
@@ -24,7 +25,15 @@ static const CGEventField kCGEventGestureSwipeVelocityY= (CGEventField)130;  // 
 static const CGEventField kCGEventGesturePhase         = (CGEventField)132;  // CGSGesturePhase
 static const CGEventField kCGEventGestureSwipePositionX = (CGEventField)125;
 static const CGEventField kCGEventGesturePhaseAlias     = (CGEventField)134;
+static const CGEventField kCGEventGestureProgressAlias  = (CGEventField)135;
+static const CGEventField kCGEventGestureInvertedFlag   = (CGEventField)136;
 static const CGEventField kCGEventGestureZoomDeltaY     = (CGEventField)138;
+static const CGEventField kCGEventGestureAxisDenormal2  = (CGEventField)139;
+static const CGEventField kCGEventGestureAxisAlias      = (CGEventField)165;
+static const CGEventField kCGEventGestureAxisDenormal   = (CGEventField)119;
+static const CGEventField kCGEventGestureDockFlag       = (CGEventField)41;
+static const int64_t kDockSwipeFlagValue                = 33231;
+static const double kHorizontalAxisDenormal             = 1.401298464324817e-45; // IEEE-754 float32 bits 0x1
 
 // --- Type / enum constants (SPEC §1.3) ------------------------------------
 static const uint32_t kIOHIDEventTypeDockSwipe = 23;   // written into field 110
@@ -62,11 +71,58 @@ extern CFStringRef CGSCopyActiveMenuBarDisplayIdentifier(CGSConnectionID connect
 extern CGSConnectionID CGSMainConnectionID(void) __attribute__((weak_import));
 extern CGSSpaceID  CGSGetActiveSpace(CGSConnectionID connection) __attribute__((weak_import));
 extern CFArrayRef  CGSCopySpacesForWindows(CGSConnectionID connection, int selector, CFArrayRef windowIDs) __attribute__((weak_import));
+extern CGSSpaceID CGSSpaceCreate(CGSConnectionID, int, CFDictionaryRef) __attribute__((weak_import));
+extern void CGSSpaceSetAbsoluteLevel(CGSConnectionID, CGSSpaceID, int) __attribute__((weak_import));
+extern void CGSSpaceAddWindowsAndRemoveFromSpaces(CGSConnectionID, CGSSpaceID, CFArrayRef, int) __attribute__((weak_import));
+extern void CGSShowSpaces(CGSConnectionID, CFArrayRef) __attribute__((weak_import));
+extern void CGSHideSpaces(CGSConnectionID, CFArrayRef) __attribute__((weak_import));
+extern void CGSSpaceDestroy(CGSConnectionID, CGSSpaceID) __attribute__((weak_import));
 
 bool strafe_cgs_available(void) {
     return (&CGSMainConnectionID != NULL) &&
            (&CGSGetActiveSpace != NULL) &&
            (&CGSCopyManagedDisplaySpaces != NULL);
+}
+
+static CFArrayRef id_array(int64_t value) {
+    CFNumberRef number = CFNumberCreate(NULL, kCFNumberSInt64Type, &value);
+    const void *elements[] = { number };
+    CFArrayRef array = CFArrayCreate(NULL, elements, 1, &kCFTypeArrayCallBacks);
+    CFRelease(number);
+    return array;
+}
+
+// Even a sticky NSPanel can slide with full-screen Spaces. Keep our two
+// passive windows together in a non-desktop overlay, just above the normal
+// desktops. This is owned by the app's main connection, on the main thread.
+static CGSSpaceID overlaySpace = 0;
+
+void strafe_pin_overlay_window(CGWindowID window) {
+    if (!window || !CGSMainConnectionID || !CGSSpaceCreate || !CGSSpaceSetAbsoluteLevel ||
+        !CGSSpaceAddWindowsAndRemoveFromSpaces || !CGSShowSpaces || !CGSHideSpaces ||
+        !CGSSpaceDestroy) { return; }
+    CGSConnectionID connection = CGSMainConnectionID();
+    if (!overlaySpace) {
+        overlaySpace = CGSSpaceCreate(connection, 1, NULL);
+        if (!overlaySpace) { return; }
+        CGSSpaceSetAbsoluteLevel(connection, overlaySpace, 1);
+        CFArrayRef spaces = id_array(overlaySpace);
+        CGSShowSpaces(connection, spaces);
+        CFRelease(spaces);
+    }
+    CFArrayRef windows = id_array(window);
+    CGSSpaceAddWindowsAndRemoveFromSpaces(connection, overlaySpace, windows, 0x7);
+    CFRelease(windows);
+}
+
+void strafe_destroy_overlay_space(void) {
+    if (!overlaySpace || !CGSMainConnectionID || !CGSHideSpaces || !CGSSpaceDestroy) { return; }
+    CGSConnectionID connection = CGSMainConnectionID();
+    CFArrayRef spaces = id_array(overlaySpace);
+    CGSHideSpaces(connection, spaces);
+    CFRelease(spaces);
+    CGSSpaceDestroy(connection, overlaySpace);
+    overlaySpace = 0;
 }
 
 // --- Synthesis (SPEC §1.5) ------------------------------------------------
@@ -187,12 +243,63 @@ bool strafe_post_switch_gestures(StrafeDirection direction, unsigned int steps, 
 }
 
 // One phase with caller-chosen progress and velocity, for the animated
-// Transition speed presets (SPEC §1.4). A began, then a `changed` stream whose
-// progress climbs, then an ended is what makes the WindowServer run its slide
-// instead of flicking. The instant preset does not use this — it still goes
-// through `strafe_post_switch_gesture` above, unchanged.
+// Transition speed presets and live 1:1 horizontal finger-following (SPEC §1.4).
+// Uses Mac Mouse Fix / dockswipe.m's exact macOS fluid Dock-swipe fields
+// (float32 progress alias in field 135, zero velocity during Began/Changed,
+// zero Y velocity, and companion gesture marker) so WindowServer composites
+// cleanly without lingering elements from the previous Space.
 bool strafe_post_dock_swipe_phase(int64_t phase, double progress, double velocity, CGPoint location) {
-    return post_dock_swipe_shaped((CGSGesturePhase)phase, progress, velocity, location);
+    const bool augmented = strafe_uses_iohid_payload();
+    if (augmented) {
+        const double vel = (phase == kCGSGesturePhaseEnded || phase == kCGSGesturePhaseCancelled) ? velocity : 0.0;
+        return post_dock_swipe_shaped((CGSGesturePhase)phase, progress, vel, location);
+    }
+
+    if (strafe_posted_sign_reversed()) { progress = -progress; velocity = -velocity; }
+
+    CGEventRef ev = CGEventCreate(NULL);
+    if (!ev) { return false; }
+    CGEventSetIntegerValueField(ev, kCGSEventTypeField,            kCGSEventDockControl);
+    CGEventSetIntegerValueField(ev, kCGEventGestureHIDType,        kIOHIDEventTypeDockSwipe);
+    CGEventSetIntegerValueField(ev, kCGEventGesturePhase,          phase);
+    CGEventSetIntegerValueField(ev, kCGEventGesturePhaseAlias,     phase);
+    CGEventSetDoubleValueField (ev, kCGEventGestureSwipeProgress,  progress);
+
+    // WindowServer reads the float32 bit-pattern alias in field 135 for fluid slides.
+    float progressFloat = (float)progress;
+    uint32_t progressBits = 0;
+    memcpy(&progressBits, &progressFloat, sizeof(progressFloat));
+    CGEventSetIntegerValueField(ev, kCGEventGestureProgressAlias,  (int64_t)progressBits);
+
+    CGEventSetIntegerValueField(ev, kCGEventGestureDockFlag,       kDockSwipeFlagValue);
+    CGEventSetDoubleValueField (ev, kCGEventGestureAxisDenormal,   kHorizontalAxisDenormal);
+    CGEventSetDoubleValueField (ev, kCGEventGestureAxisDenormal2,  kHorizontalAxisDenormal);
+    CGEventSetIntegerValueField(ev, kCGEventGestureSwipeMotion,    kCGGestureMotionHorizontal);
+    CGEventSetIntegerValueField(ev, kCGEventGestureAxisAlias,      kCGGestureMotionHorizontal);
+    CGEventSetIntegerValueField(ev, kCGEventGestureInvertedFlag,   0);
+
+    const bool terminal = (phase == kCGSGesturePhaseEnded || phase == kCGSGesturePhaseCancelled);
+    CGEventSetDoubleValueField (ev, kCGEventGestureSwipeVelocityX, terminal ? velocity : 0.0);
+    CGEventSetDoubleValueField (ev, kCGEventGestureSwipeVelocityY, terminal ? velocity : 0.0);
+    CGEventSetIntegerValueField(ev, kCGEventSourceUserData,        kGrindowSyntheticEventTag);
+    CGEventSetLocation(ev, location);
+
+    // Post e30 first, then companion e29 (matching Mac Mouse Fix / TouchSimulator.m).
+    CGEventPost(kCGSessionEventTap, ev);
+    CFRelease(ev);
+
+    if (phase != kCGSGesturePhaseChanged) {
+        CGEventRef companion = CGEventCreate(NULL);
+        if (companion) {
+            CGEventSetIntegerValueField(companion, kCGSEventTypeField,      kCGSEventGesture);
+            CGEventSetIntegerValueField(companion, kCGEventGestureDockFlag, kDockSwipeFlagValue);
+            CGEventSetIntegerValueField(companion, kCGEventSourceUserData,  kGrindowSyntheticEventTag);
+            CGEventSetLocation(companion, location);
+            CGEventPost(kCGSessionEventTap, companion);
+            CFRelease(companion);
+        }
+    }
+    return true;
 }
 
 // --- Topology (SPEC §6) ---------------------------------------------------
@@ -439,17 +546,19 @@ bool strafe_space_has_windows(uint64_t spaceID) {
     if (spaceID == 0 || (&CGSMainConnectionID == NULL) || (&CGSCopySpacesForWindows == NULL)) {
         return true;
     }
+    // Use OnScreenOnly so minimized windows and hidden apps don't mask an empty Desktop,
+    // and check each window individually so AllSpaces windows (belonging to >1 Space, e.g.
+    // System Settings pinned to All Desktops) don't trick the yank guard into skipping.
     CFArrayRef windows = CGWindowListCopyWindowInfo(
-        kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
     if (!windows) { return true; }
 
+    CGSConnectionID conn = CGSMainConnectionID();
+    int32_t ownPID = (int32_t)getpid();
     CFIndex count = CFArrayGetCount(windows);
-    CFMutableArrayRef windowIDs = CFArrayCreateMutable(kCFAllocatorDefault, count, &kCFTypeArrayCallBacks);
-    if (!windowIDs) {
-        CFRelease(windows);
-        return true;
-    }
-    for (CFIndex i = 0; i < count; i++) {
+    bool found = false;
+
+    for (CFIndex i = 0; i < count && !found; i++) {
         CFDictionaryRef win = (CFDictionaryRef)CFArrayGetValueAtIndex(windows, i);
         if (!win) { continue; }
         CFNumberRef layerNum = (CFNumberRef)CFDictionaryGetValue(win, kCGWindowLayer);
@@ -457,30 +566,30 @@ bool strafe_space_has_windows(uint64_t spaceID) {
         if (!layerNum || !CFNumberGetValue(layerNum, kCFNumberIntType, &layer) || layer != 0) {
             continue;
         }
+        CFNumberRef pidNum = (CFNumberRef)CFDictionaryGetValue(win, kCGWindowOwnerPID);
+        int32_t pid = 0;
+        if (pidNum && CFNumberGetValue(pidNum, kCFNumberSInt32Type, &pid) && pid == ownPID) {
+            continue;
+        }
         CFNumberRef num = (CFNumberRef)CFDictionaryGetValue(win, kCGWindowNumber);
-        if (num) { CFArrayAppendValue(windowIDs, num); }
+        if (!num) { continue; }
+
+        const void *values[1] = { num };
+        CFArrayRef single = CFArrayCreate(kCFAllocatorDefault, values, 1, &kCFTypeArrayCallBacks);
+        if (!single) { continue; }
+        CFArrayRef spaces = CGSCopySpacesForWindows(conn, 0x7, single);
+        CFRelease(single);
+        if (!spaces) { continue; }
+
+        if (CFArrayGetCount(spaces) == 1) {
+            CFNumberRef sidNum = (CFNumberRef)CFArrayGetValueAtIndex(spaces, 0);
+            uint64_t sid = 0;
+            if (sidNum && CFNumberGetValue(sidNum, kCFNumberSInt64Type, &sid) && sid == spaceID) {
+                found = true;
+            }
+        }
+        CFRelease(spaces);
     }
     CFRelease(windows);
-
-    if (CFArrayGetCount(windowIDs) == 0) {
-        CFRelease(windowIDs);
-        return false;
-    }
-
-    CFArrayRef spaces = CGSCopySpacesForWindows(CGSMainConnectionID(), 0x7, windowIDs);
-    CFRelease(windowIDs);
-    if (!spaces) { return true; }
-
-    bool found = false;
-    CFIndex spaceCount = CFArrayGetCount(spaces);
-    for (CFIndex i = 0; i < spaceCount; i++) {
-        CFNumberRef sidNum = (CFNumberRef)CFArrayGetValueAtIndex(spaces, i);
-        uint64_t sid = 0;
-        if (sidNum && CFNumberGetValue(sidNum, kCFNumberSInt64Type, &sid) && sid == spaceID) {
-            found = true;
-            break;
-        }
-    }
-    CFRelease(spaces);
     return found;
 }

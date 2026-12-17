@@ -52,6 +52,22 @@ final class NavigationTests: XCTestCase {
         XCTAssertEqual(spaces[2].compactLabel(customName: nil), "Brave")
         XCTAssertEqual(spaces[0].compactLabel(customName: "Agents"), "Agents")
         XCTAssertEqual(SpaceInfo.abbreviateAppName("1Password"), "1Password")
+
+        // Without Screen Recording permission macOS omits TileSpaces[].appName, so fall back to PID lookup.
+        let redactedFS: [String: Any] = [
+            "id64": 20,
+            "type": 4,
+            "pid": 42838,
+            "TileLayoutManager": ["TileSpaces": [["pid": 42838]]]
+        ]
+        let pidOnlySpaces = DisplaySpaces.parse(
+            [["Display Identifier": "Main", "Spaces": [redactedFS], "Current Space": ["id64": 20]]],
+            connected: ["main": "Built-in"],
+            mainDisplayID: "main",
+            resolveAppName: { pid in pid == 42838 ? "1Password" : nil }
+        )[0].spaces
+        XCTAssertEqual(pidOnlySpaces.map(\.label), ["1Password"])
+        XCTAssertEqual(pidOnlySpaces.map(\.appName), ["1Password"])
     }
 
     func testNativeTrackpadGestureConflictMatrix() {

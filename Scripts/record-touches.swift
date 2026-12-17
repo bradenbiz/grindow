@@ -191,7 +191,7 @@ for (index, scenario) in selected.enumerated() {
         print("Press Enter, then do the gesture.", terminator: " ")
         _ = readLine()
         let frames = recordGesture()
-        let maxFingers = frames.map { $0.touches.filter { $0.state == 4 }.count }.max() ?? 0
+        let maxFingers: Int = frames.map { $0.touches.filter { $0.state == 4 }.count }.max() ?? 0
         let duration = frames.last?.t ?? 0
         print("Captured \(frames.count) frames over \(String(format: "%.2f", duration)) s, up to \(maxFingers) finger(s).")
         print("Keep it? [Y/n]", terminator: " ")
