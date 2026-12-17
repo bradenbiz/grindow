@@ -17,6 +17,10 @@ xcuserdata/
 Packages/
 Package.resolved
 
+# Private trackpad captures, including legacy recordings
+/Tests/Fixtures/Touches/Local/
+/Tests/Fixtures/Touches/*.json
+
 # macOS
 .DS_Store
 *.swp
