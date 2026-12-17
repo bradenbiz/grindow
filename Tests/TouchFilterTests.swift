@@ -603,6 +603,24 @@ final class TouchFilterTests: XCTestCase {
         }
     }
 
+    func testEdgeFirstDetectedOnLiftDoesNotFlashAnOverlay() {
+        var overlay = InteractiveOverlayDrag()
+        let edge = InteractiveOverlayPlan(displayID: "D1", originSpaceID: 45, direction: .right,
+                                          targetSpaceID: nil, stripDelta: 0, pointX: 500, pointY: 500)
+        _ = overlay.update(contacts: threeRest, at: 1, invertSwipes: true) { _ in edge }
+        let final = moved(threeRest, dx: -0.055)
+        let actions = overlay.update(contacts: [], liftedContacts: final, at: 1.012, invertSwipes: true) { _ in edge }
+        XCTAssertTrue(actions.isEmpty, "There was no visible drag to spring back")
+        XCTAssertFalse(overlay.isActive)
+
+        // A real drag into the edge still follows the finger and springs back.
+        _ = overlay.update(contacts: threeRest, at: 1.020, invertSwipes: true) { _ in edge }
+        XCTAssertFalse(overlay.update(contacts: final, at: 1.032, invertSwipes: true) { _ in edge }.isEmpty)
+        guard case .finished(_, _, _, false)? = overlay.finishOnLift(at: 1.040).last else {
+            return XCTFail("Expected a visible edge drag to cancel")
+        }
+    }
+
     func testStaggeredLiftAndSingleFrameFlickPreserveFinalTravel() {
         let rightPlan = InteractiveOverlayPlan(
             displayID: "D1", originSpaceID: 54, direction: .right,

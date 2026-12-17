@@ -1068,7 +1068,11 @@ struct InteractiveOverlayDrag {
                     queryAvailability: queryAvailability
                 )
                 if isActive {
-                    actions.append(contentsOf: finishOnLift(at: timestamp))
+                    // A lock first seen on the lift frame has never been on
+                    // screen. Only a committed flick needs a transition.
+                    let finish = finishOnLift(at: timestamp)
+                    guard case .finished(_, _, _, true)? = finish.first else { return [] }
+                    actions.append(contentsOf: finish)
                     return actions
                 }
             }
