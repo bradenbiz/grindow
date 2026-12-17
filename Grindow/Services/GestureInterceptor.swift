@@ -51,8 +51,8 @@ private let scrollTapCallback: CGEventTapCallBack = { _, type, event, _ in
 ///    4-finger gestures, Mission Control navigation, Magic Mouse swipes, and
 ///    Grindow's own tagged synthetic bursts pass through untouched.
 ///
-/// 3. **Scroll tap**: disabled until Grindow owns a vertical swipe, so
-///    ordinary scrolling does not wait for Grindow's main run loop.
+/// 3. **Scroll tap**: enabled while tracking three fingers and the tail of
+///    a vertical swipe. Ordinary scrolling bypasses Grindow's main run loop.
 class GestureInterceptor: NSObject, ObservableObject {
     static let shared = GestureInterceptor()
 

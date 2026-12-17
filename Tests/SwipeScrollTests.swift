@@ -47,9 +47,28 @@ final class SwipeScrollTests: XCTestCase {
         XCTAssertEqual(delivered, 0, "The return swipe moved the app's scroll position")
     }
 
+    func testVerticalScrollCanStartBetweenThirdContactAndInteractiveLock() {
+        fingers(2, 1, new: 2)
+        XCTAssertFalse(pipeline.watchesScroll(at: 1))
+        fingers(3, 1.01, new: 1)
+        XCTAssertTrue(pipeline.watchesScroll(at: 1.01))
+        XCTAssertTrue(pipeline.shouldSuppressScroll(wheel(.began, delta: 9), at: 1.021))
+        XCTAssertTrue(pipeline.shouldSuppressScroll(wheel(.changed, delta: 31), at: 1.03))
+
+        // Without a vertical lock there's no reason to claim inertia or a
+        // two-finger scroll. Horizontal wheel events can have a small Y delta.
+        let horizontal = wheel(.changed, delta: 1)
+        horizontal.setIntegerValueField(.scrollWheelEventPointDeltaAxis2, value: 30)
+        XCTAssertFalse(pipeline.shouldSuppressScroll(horizontal, at: 1.031))
+        XCTAssertFalse(pipeline.shouldSuppressScroll(wheel(nil, momentum: 2), at: 1.032))
+        XCTAssertFalse(pipeline.watchesScroll(at: 1.2))
+        fingers(2, 1.21, lift: true)
+        XCTAssertFalse(pipeline.shouldSuppressScroll(wheel(.began), at: 1.22))
+    }
+
     func testInteractiveLockProtectsBeforeDiscreteThresholdAndSurvivesPartialFrame() {
         fingers(3, 1, new: 3)
-        XCTAssertFalse(pipeline.watchesScroll(at: 1))
+        XCTAssertFalse(pipeline.shouldSuppressScroll(wheel(nil, momentum: 1), at: 1))
         XCTAssertEqual(fingers(3, 1.01, y: 0.52), [])
         pipeline.claimVerticalDrag()
         XCTAssertTrue(pipeline.shouldSuppressScroll(wheel(.began), at: 1.012))
@@ -59,6 +78,18 @@ final class SwipeScrollTests: XCTestCase {
         fingers(2, 1.04, lift: true)
         XCTAssertTrue(pipeline.shouldSuppressScroll(wheel(.began), at: 1.05))
         XCTAssertFalse(pipeline.shouldSuppressScroll(wheel(), at: 1.30))
+    }
+
+    func testTrackingStopsWatchingForHorizontalOwnershipOrPointerPress() {
+        fingers(3, 1, new: 3)
+        XCTAssertTrue(pipeline.handleDockSwipeBegan(axis: .horizontal, at: 1.01, exposeActive: false))
+        XCTAssertFalse(pipeline.watchesScroll(at: 1.02))
+        XCTAssertFalse(pipeline.shouldSuppressScroll(wheel(), at: 1.02))
+        fingers(0, 1.03, lift: true)
+        fingers(3, 1.04, new: 3)
+        pipeline.pointerPressed()
+        XCTAssertFalse(pipeline.watchesScroll(at: 1.05))
+        XCTAssertFalse(pipeline.shouldSuppressScroll(wheel(), at: 1.05))
     }
 
     func testMayBeginDoesNotReleaseSwipeMomentum() {
@@ -83,6 +114,38 @@ final class SwipeScrollTests: XCTestCase {
             XCTAssertFalse(pipeline.shouldSuppressScroll(wheel(nil, momentum: 3, delta: 0), at: 1.274))
             XCTAssertFalse(pipeline.watchesScroll(at: 1.275))
         }
+    }
+
+    func testThirdFingerReturningDuringLiftDoesNotStartANewScroll() {
+        fingers(3, 1, new: 3)
+        fingers(3, 1.03, y: 0.63)
+        fingers(2, 1.06, lift: true)
+        fingers(3, 1.062, new: 1)
+        XCTAssertTrue(pipeline.shouldSuppressScroll(wheel(.changed, delta: 24), at: 1.062))
+        XCTAssertFalse(pipeline.shouldSuppressScroll(wheel(.ended, delta: 0), at: 1.062))
+        XCTAssertTrue(pipeline.shouldSuppressScroll(wheel(nil, momentum: 1, delta: 51), at: 1.077))
+        fingers(0, 1.077, lift: true)
+        XCTAssertTrue(pipeline.shouldSuppressScroll(wheel(nil, momentum: 2), at: 1.09))
+        XCTAssertFalse(pipeline.watchesScroll(at: 1.25))
+    }
+
+    func testPreviousMomentumEndDuringLiftDoesNotReleaseTheReturnSwipe() {
+        fingers(3, 1, new: 3)
+        fingers(3, 1.03, y: 0.63)
+        fingers(2, 1.06, lift: true)
+        XCTAssertFalse(pipeline.shouldSuppressScroll(wheel(.ended, delta: 0), at: 1.066))
+        // macOS delivered the old momentum's end and the return swipe's
+        // opposite momentum start together, before the last finger lifted.
+        XCTAssertTrue(pipeline.shouldSuppressScroll(wheel(nil, momentum: 1, delta: -65), at: 1.066))
+        XCTAssertTrue(pipeline.shouldSuppressScroll(wheel(nil, momentum: 2, delta: -709), at: 1.066))
+        XCTAssertFalse(pipeline.shouldSuppressScroll(wheel(nil, momentum: 3, delta: 0), at: 1.066))
+        XCTAssertTrue(pipeline.shouldSuppressScroll(wheel(nil, momentum: 1, delta: 53), at: 1.066))
+        fingers(1, 1.072, lift: true)
+        XCTAssertTrue(pipeline.shouldSuppressScroll(wheel(nil, momentum: 2), at: 1.074))
+        fingers(0, 1.085, lift: true)
+        XCTAssertTrue(pipeline.shouldSuppressScroll(wheel(nil, momentum: 2), at: 1.10))
+        XCTAssertFalse(pipeline.shouldSuppressScroll(wheel(nil, momentum: 3, delta: 0), at: 1.11))
+        XCTAssertFalse(pipeline.watchesScroll(at: 1.12))
     }
 
     func testNewContactsDoNotPassOldMomentumBeforeDirectScrolling() {
@@ -126,6 +189,15 @@ final class SwipeScrollTests: XCTestCase {
             XCTAssertFalse(pipeline.shouldSuppressScroll(wheel(), at: 1.06))
             XCTAssertFalse(pipeline.watchesScroll(at: 1.07))
         }
+    }
+
+    func testNewTwoFingerScrollCanReplaceAllThreeFingersInOneReport() {
+        fingers(3, 1, new: 3)
+        fingers(3, 1.03, y: 0.63)
+        fingers(2, 1.04, new: 2, lift: true)
+        XCTAssertTrue(pipeline.shouldSuppressScroll(wheel(nil, momentum: 2), at: 1.045))
+        XCTAssertFalse(pipeline.shouldSuppressScroll(wheel(.began), at: 1.05))
+        XCTAssertFalse(pipeline.watchesScroll(at: 1.06))
     }
 
     func testUnrelatedInputIsNeverSwallowed() {

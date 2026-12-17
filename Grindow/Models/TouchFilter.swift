@@ -196,14 +196,26 @@ struct SwipeInputPipeline {
         scrollGuard = nil
     }
 
+    private func guardedStage(at timestamp: TimeInterval) -> ScrollGuard? {
+        guard let scrollGuard, let lastTouchTimestamp,
+              timestamp >= lastTouchTimestamp, timestamp <= scrollGuard.deadline else { return nil }
+        return scrollGuard.stage
+    }
+
+    // The first wheel samples can precede the touch frame that locks the
+    // overlay. Only watch this gap while three eligible fingers are down.
+    private func trackingThreeFingers(at timestamp: TimeInterval) -> Bool {
+        guard recognizer.isTracking, claimedDockAxis != .horizontal, passedThroughDock == nil,
+              let lastAcceptedTouchTimestamp else { return false }
+        return timestamp >= lastAcceptedTouchTimestamp && timestamp <= lastAcceptedTouchTimestamp + scrollTail
+    }
+
     func watchesScroll(at timestamp: TimeInterval) -> Bool {
-        guard let scrollGuard, let lastTouchTimestamp else { return false }
-        return timestamp >= lastTouchTimestamp && timestamp <= scrollGuard.deadline
+        guardedStage(at: timestamp) != nil || trackingThreeFingers(at: timestamp)
     }
 
     mutating func shouldSuppressScroll(_ event: CGEvent, at timestamp: TimeInterval) -> Bool {
-        guard let stage = scrollGuard?.stage, watchesScroll(at: timestamp),
-              event.type == .scrollWheel,
+        guard event.type == .scrollWheel,
               event.getIntegerValueField(.eventSourceUnixProcessID) == 0,
               event.getIntegerValueField(.scrollWheelEventIsContinuous) != 0,
               !event.flags.contains(.maskControl) else { return false }
@@ -212,17 +224,31 @@ struct SwipeInputPipeline {
         let momentum = event.getIntegerValueField(.scrollWheelEventMomentumPhase)
         guard phase != 0 || momentum != 0 else { return false }
 
+        let began = phase == CGScrollPhase.began.rawValue
+        let direct = began || phase == CGScrollPhase.changed.rawValue
+        let dy = event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1)
+        if momentum == 0, direct, trackingThreeFingers(at: timestamp) {
+            let dx = event.getIntegerValueField(.scrollWheelEventPointDeltaAxis2)
+            if abs(Double(dy)) > SwipeResponse.dominance * abs(Double(dx)) { return true }
+        }
+
+        // Only a claimed vertical swipe can guard a staggered lift or inertia.
+        guard let stage = guardedStage(at: timestamp) else { return false }
         // macOS can send mayBegin *during* the old momentum stream. Only
         // actual direct scrolling establishes that the new gesture took over.
-        let began = phase == CGScrollPhase.began.rawValue
-        let freshMovement = stage == .momentumOnly && (began || phase == CGScrollPhase.changed.rawValue)
+        let freshMovement = stage == .momentumOnly && direct
         if momentum == 0 && (freshMovement || (began && !isTouching)) {
             releaseScroll()
             return false
         }
         if stage != .dragging {
-            if momentum == CGMomentumScrollPhase.end.rawValue || phase == CGScrollPhase.cancelled.rawValue {
+            if phase == CGScrollPhase.cancelled.rawValue {
                 releaseScroll()
+            } else if momentum == CGMomentumScrollPhase.end.rawValue {
+                // A previous swipe's end can arrive beside the next swipe's
+                // momentum start while fingers are still lifting. Keep the
+                // existing deadline in that case, without extending it.
+                if stage != .lifting || !isTouching { releaseScroll() }
             } else if momentum != 0 {
                 // Inertia can last much longer than the gap between samples.
                 scrollGuard?.deadline = timestamp + scrollTail
@@ -230,7 +256,7 @@ struct SwipeInputPipeline {
         }
         // Keep zero-delta end/cancel events for apps that saw a scroll start
         // before the third finger landed. Leave purely horizontal input alone.
-        return event.getIntegerValueField(.scrollWheelEventPointDeltaAxis1) != 0
+        return dy != 0
     }
 
     /// True if a 4+ finger gesture is currently latched (so macOS 4-finger
@@ -346,11 +372,12 @@ struct SwipeInputPipeline {
         lastAcceptedTouchTimestamp = timestamp
         var outputs: [Output] = []
 
+        let allBegan = report.beganCount > 0 && report.beganCount == accepted.touches.count
         if pointerButtonDown || accepted.touches.count > ThreeFingerSwipeRecognizer.fingerCount {
             releaseScroll()
-        } else if accepted.restart || report.beganCount > 0 {
-            // Fresh contacts can land before the previous swipe's inertia
-            // stops. Allow their direct scroll without passing that inertia.
+        } else if accepted.restart || allBegan || (!isTouching && !accepted.touches.isEmpty) {
+            // Only a new set of contacts can start a fresh scroll. A finger
+            // can briefly land again while the others are still lifting.
             if let guardState = scrollGuard {
                 scrollGuard = (.momentumOnly, min(guardState.deadline, timestamp + scrollTail))
             }
