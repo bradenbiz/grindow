@@ -108,7 +108,7 @@ class GestureInterceptor: NSObject, ObservableObject {
     private var overlayDrag = InteractiveOverlayDrag()
     private var horizontalGlideTask: Task<Void, Never>?
     private var horizontalGlideID: UInt64 = 0
-    private var pendingGlide: (point: CGPoint, target: Double)?
+    private var pendingGlide: (point: CGPoint, target: Double, velocity: Double)?
     /// Flushes a missed `.ended` lift if `TouchFilter` held a short/empty frame and silence follows.
     private var liftFlushTask: Task<Void, Never>?
     private var suppressDiscreteForGesture = false
@@ -813,8 +813,7 @@ class GestureInterceptor: NSObject, ObservableObject {
             _ = strafe_post_dock_swipe_phase(strafe_gesture_phase_cancelled(), 0, 0, glide.point)
             return
         }
-        let velocity: Double = glide.target > 0 ? 30 : -30
-        _ = strafe_post_dock_swipe_phase(strafe_gesture_phase_ended(), glide.target, velocity, glide.point)
+        _ = strafe_post_dock_swipe_phase(strafe_gesture_phase_ended(), glide.target, glide.velocity, glide.point)
     }
 
     private func executeInteractiveActions(_ actions: [InteractiveHorizontalDrag.Action], plan: InteractiveHorizontalPlan?) {
@@ -838,16 +837,19 @@ class GestureInterceptor: NSObject, ObservableObject {
                 } else {
                     // Publish the committed destination IMMEDIATELY at t=0ms so HUD highlight
                     // and cached plans update before any rapid follow-up swipe can query them,
-                    // while smoothly gliding Changed past glideTarget over ~32ms (4x8ms @ 120Hz).
+                    // while smoothly gliding Changed past glideTarget with zero dead pause at the end.
                     onInteractiveHorizontalFinished?(outcome)
                     let sign: Double = progress >= 0 ? 1 : -1
                     let target = sign * SwipeResponse.glideTarget
-                    pendingGlide = (point, target)
+                    let speed = AppSettings.shared.transitionSpeed
+                    let glideVelocity = sign * min(48.0, max(abs(velocity), speed == .quick ? 36.0 : 28.0))
+                    pendingGlide = (point, target, glideVelocity)
                     horizontalGlideID &+= 1
                     let myID = horizontalGlideID
                     horizontalGlideTask?.cancel()
+                    let steps = (speed == .quick || abs(progress) >= 0.45) ? 2 : 3
+                    let stepInterval: TimeInterval = 0.008
                     horizontalGlideTask = Task { @MainActor [weak self] in
-                        let steps = 4
                         for step in 1...steps {
                             guard let self, !Task.isCancelled, self.horizontalGlideID == myID else {
                                 return
@@ -856,7 +858,9 @@ class GestureInterceptor: NSObject, ObservableObject {
                             let eased = 1.0 - pow(1.0 - t, 2.0)
                             let p = progress + (target - progress) * eased
                             _ = strafe_post_dock_swipe_phase(strafe_gesture_phase_changed(), p, 0, point)
-                            try? await Task.sleep(for: .seconds(SwipeResponse.glideDuration / Double(steps)))
+                            if step < steps {
+                                try? await Task.sleep(for: .seconds(stepInterval))
+                            }
                         }
                         guard let self, !Task.isCancelled, self.horizontalGlideID == myID else {
                             return

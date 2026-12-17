@@ -690,4 +690,37 @@ final class TouchFilterTests: XCTestCase {
         XCTAssertFalse(flipped.pulledBack)
         XCTAssertLessThan(flipped.velocity, -2.0)
     }
+
+    func testOneFrameHorizontalFlickEmitsAllThreePhasesAndPreservesLastActivePlan() {
+        var drag = InteractiveHorizontalDrag()
+        let plan = InteractiveHorizontalPlan(
+            displayID: "D1", leftTargetSpaceID: 1, rightTargetSpaceID: 3, pointX: 720, pointY: 450
+        )
+        // Frame 0: 3 fingers land.
+        XCTAssertTrue(drag.update(contacts: threeRest, at: 1.000, invertSwipes: true, aspectRatio: 1.55) { _ in plan }.isEmpty)
+        // Frame 1 (10ms later): ultra-fast flick ends on the very next frame via liftedContacts.
+        let actions = drag.update(
+            contacts: [],
+            liftedContacts: moved(threeRest, dx: -0.055),
+            at: 1.010,
+            invertSwipes: true,
+            aspectRatio: 1.55
+        ) { _ in plan }
+
+        // Must emit .began(0), .changed(progress), .ended(progress, velocity, committed)
+        // so WindowServer always receives all three Dock-swipe phases, and preserve lastActivePlan.
+        XCTAssertEqual(actions.count, 3)
+        XCTAssertEqual(drag.lastActivePlan, plan)
+        guard actions.count == 3,
+              case .began(let beganProgress) = actions[0],
+              case .changed(let changedProgress) = actions[1],
+              case .ended(let endedProgress, let velocity, let outcome) = actions[2] else {
+            return XCTFail("Expected [.began, .changed, .ended], got \(actions)")
+        }
+        XCTAssertEqual(beganProgress, 0, accuracy: 0.0001)
+        XCTAssertGreaterThan(changedProgress, 0.20)
+        XCTAssertEqual(endedProgress, changedProgress, accuracy: 0.0001)
+        XCTAssertGreaterThan(velocity, 15.0)
+        XCTAssertEqual(outcome, InteractiveHorizontalOutcome(displayID: "D1", committed: true, targetSpaceID: 3))
+    }
 }

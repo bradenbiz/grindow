@@ -132,21 +132,33 @@ bool strafe_uses_iohid_payload(void) {
 }
 
 // Whether "Natural scrolling" is on (System Settings > Trackpad > Scroll &
-// Zoom). An absent key means the macOS default, which is on. Read at post time,
-// not cached, so toggling the setting takes effect without relaunching.
+// Zoom). An absent key means the macOS default, which is on. Cached for 1 s
+// so 120 Hz dock-swipe frames don't query cfprefsd on every event, while
+// System Settings toggles still take effect immediately without relaunching.
 static bool natural_scrolling_enabled(void) {
+    static CFAbsoluteTime lastChecked = 0;
+    static bool cachedValue = true;
+    static bool hasCached = false;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (hasCached && now >= lastChecked && (now - lastChecked) < 1.0) {
+        return cachedValue;
+    }
     CFPropertyListRef value = CFPreferencesCopyAppValue(
         CFSTR("com.apple.swipescrolldirection"), kCFPreferencesAnyApplication);
-    if (!value) { return true; }
     bool enabled = true;
-    if (CFGetTypeID(value) == CFBooleanGetTypeID()) {
-        enabled = CFBooleanGetValue((CFBooleanRef)value);
-    } else if (CFGetTypeID(value) == CFNumberGetTypeID()) {
-        int number = 1;
-        CFNumberGetValue((CFNumberRef)value, kCFNumberIntType, &number);
-        enabled = number != 0;
+    if (value) {
+        if (CFGetTypeID(value) == CFBooleanGetTypeID()) {
+            enabled = CFBooleanGetValue((CFBooleanRef)value);
+        } else if (CFGetTypeID(value) == CFNumberGetTypeID()) {
+            int number = 1;
+            CFNumberGetValue((CFNumberRef)value, kCFNumberIntType, &number);
+            enabled = number != 0;
+        }
+        CFRelease(value);
     }
-    CFRelease(value);
+    cachedValue = enabled;
+    lastChecked = now;
+    hasCached = true;
     return enabled;
 }
 

@@ -71,7 +71,12 @@ class SpaceManager: ObservableObject {
                let finishedDisplay = self.displays.first(where: { $0.id == finishedDisplayID }) {
                 self.lastObservedSpaceByDisplay[finishedDisplayID] = finishedDisplay.currentSpaceID
                 if error == nil {
-                    SpaceTransitionAnimator.shared.rememberLanding(displayID: finishedDisplayID, spaceID: finishedDisplay.currentSpaceID)
+                    let delayMs = SpaceTransitionAnimator.shared.isOverlayActive ? 160 : 350
+                    SpaceTransitionAnimator.shared.rememberLanding(
+                        displayID: finishedDisplayID,
+                        spaceID: finishedDisplay.currentSpaceID,
+                        delayMilliseconds: delayMs
+                    )
                 }
             }
             self.onChange?()
@@ -590,12 +595,16 @@ class SpaceManager: ObservableObject {
         // any intermediate horizontal Spaces), and smoothly slide the old screen away in `direction`.
         let useDirectionalOverlay: Bool
         if speed != .instant, let dir = activeSwitchDirection, (dir == .up || dir == .down || steps > 1) {
+            let originSpaceID = displays.first(where: { $0.id == display })?.currentSpaceID ?? 0
             useDirectionalOverlay = await SpaceTransitionAnimator.shared.prepare(
                 screen: screen,
                 displayNumber: number,
-                direction: dir
+                direction: dir,
+                displayID: display,
+                originSpaceID: originSpaceID
             )
         } else {
+            SpaceTransitionAnimator.shared.finishCommitSlideImmediatelyIfNeeded()
             useDirectionalOverlay = false
         }
 

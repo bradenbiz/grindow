@@ -298,15 +298,25 @@ final class SpaceTransitionAnimator {
 
     // MARK: - Discrete Slide (Hotkeys / Non-Drag)
 
-    /// Captures the display's current frame and freezes it on screen so the Space
-    /// switch can execute invisibly underneath.
-    func prepare(screen: NSScreen, displayNumber: CGDirectDisplayID, direction: SwipeDirection) async -> Bool {
+    /// Captures the display's current frame (reusing a fresh prefetch/rapid-chain snapshot
+    /// when available for 0ms start) and freezes it on screen so the Space switch executes
+    /// invisibly underneath.
+    func prepare(
+        screen: NSScreen,
+        displayNumber: CGDirectDisplayID,
+        direction: SwipeDirection,
+        displayID: String? = nil,
+        originSpaceID: UInt64 = 0
+    ) async -> Bool {
         guard isScreenRecordingGranted,
               !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else {
             return false
         }
 
+        finishCommitSlideImmediatelyIfNeeded()
         cancel()
+        settledCapture?.cancel()
+        settledCapture = nil
 
         guard #available(macOS 14.0, *) else {
             return false
@@ -316,10 +326,44 @@ final class SpaceTransitionAnimator {
         let frame = screen.frame
         let scale = previews.captureScale(for: frame.size, backingScale: screen.backingScaleFactor)
 
-        guard let snapshot = await captureDisplay(displayNumber: displayNumber, frame: frame, scale: scale) else {
+        let now = ProcessInfo.processInfo.systemUptime
+        let snapshot: CGImage?
+        if let displayID, originSpaceID != 0,
+           let prefetched = prefetchedSnapshot,
+           prefetched.displayID == displayID,
+           prefetched.spaceID == originSpaceID,
+           ((now - prefetched.at) < 0.35 || ((now - prefetched.at) < 2.5 && !hasUserInputSince(prefetched.at))) {
+            prefetchedSnapshot = nil
+            inFlightPrefetch?.task.cancel()
+            inFlightPrefetch = nil
+            snapshot = prefetched.image
+        } else if let displayID, originSpaceID != 0,
+                  let landed = lastLanded,
+                  landed.displayID == displayID,
+                  landed.spaceID == originSpaceID,
+                  (now - landed.at) < 0.35,
+                  !hasUserInputSince(landed.at),
+                  let cachedOrigin = previews.preview(on: displayID, for: originSpaceID) {
+            inFlightPrefetch?.task.cancel()
+            inFlightPrefetch = nil
+            snapshot = cachedOrigin
+        } else if let displayID, originSpaceID != 0,
+                  let running = inFlightPrefetch,
+                  running.displayID == displayID,
+                  running.spaceID == originSpaceID {
+            snapshot = await running.task.value
+            prefetchedSnapshot = nil
+        } else {
+            let captured = await captureDisplay(displayNumber: displayNumber, frame: frame, scale: scale)
+            if let captured, let displayID, originSpaceID != 0 {
+                previews.store(captured, on: displayID, for: originSpaceID)
+            }
+            snapshot = captured
+        }
+
+        guard let snapshot, activeGeneration == startGen else {
             return false
         }
-        guard activeGeneration == startGen else { return false }
 
         present(image: snapshot, incomingImage: nil, on: frame, scale: scale, direction: direction, opaqueBackdrop: false)
         return true
