@@ -56,7 +56,7 @@ final class SpaceTransitionAnimator {
     private var interactiveReady = false
     private var latestInteractiveProgress: Double = 0
     private var renderedInteractiveProgress: Double = 0
-    private var pendingInteractiveFinish: (committed: Bool, velocity: Double, speed: TransitionSpeed, onComplete: (Bool) -> Void)?
+    private var pendingInteractiveCommit: (velocity: Double, speed: TransitionSpeed, onComplete: (Bool) -> Void)?
     private var isSpaceCurrentCheck: ((String, UInt64) -> Bool)?
     private var liveStripDeltaLookup: ((String, UInt64) -> Int?)?
     private var onTargetLandedHandler: ((String, UInt64) -> Void)?
@@ -420,7 +420,7 @@ final class SpaceTransitionAnimator {
         interactiveReady = false
         latestInteractiveProgress = initialProgress
         renderedInteractiveProgress = 0
-        pendingInteractiveFinish = nil
+        pendingInteractiveCommit = nil
         isSpaceCurrentCheck = isSpaceCurrent
         liveStripDeltaLookup = liveStripDelta
         onTargetLandedHandler = onTargetLanded
@@ -490,7 +490,7 @@ final class SpaceTransitionAnimator {
             }
             guard self.activeGeneration == gen else { return }
             guard let snapshot else {
-                let finish = self.pendingInteractiveFinish
+                let finish = self.pendingInteractiveCommit
                 self.cancel()
                 finish?.onComplete(false)
                 return
@@ -500,7 +500,7 @@ final class SpaceTransitionAnimator {
             }
             #if DEBUG
             let capMs = Int(((ProcessInfo.processInfo.systemUptime - tStart) * 1000).rounded())
-            swipeLog.log("overlay beginInteractive (\(String(describing: plan.direction), privacy: .public)): capture=\(capMs)ms previewCached=\(incomingImage != nil) pendingFinish=\(self.pendingInteractiveFinish != nil)")
+            swipeLog.log("overlay beginInteractive (\(String(describing: plan.direction), privacy: .public)): capture=\(capMs)ms previewCached=\(incomingImage != nil) pendingFinish=\(self.pendingInteractiveCommit != nil)")
             #endif
             self.activateInteractiveOverlay(
                 snapshot: snapshot,
@@ -522,16 +522,9 @@ final class SpaceTransitionAnimator {
         generation: UInt64
     ) {
         guard activeGeneration == generation else { return }
-        if let pending = pendingInteractiveFinish, !pending.committed, latestInteractiveProgress < 0.08 {
-            // Tiny aborted gesture already lifted before capture completed: skip flashing the overlay.
-            pendingInteractiveFinish = nil
-            cancel()
-            pending.onComplete(false)
-            return
-        }
         // If a committed flick already lifted before capture finished, start cleanly at 0
         // so it glides smoothly instead of jumping mid-screen; otherwise match the finger's live position.
-        let initialProgressForPresent: Double = (pendingInteractiveFinish?.committed == true) ? 0 : latestInteractiveProgress
+        let initialProgressForPresent: Double = pendingInteractiveCommit == nil ? latestInteractiveProgress : 0
         present(
             image: snapshot,
             incomingImage: incomingImage,
@@ -545,9 +538,9 @@ final class SpaceTransitionAnimator {
         interactiveReady = true
         renderedInteractiveProgress = initialProgressForPresent
 
-        if let pending = pendingInteractiveFinish {
-            pendingInteractiveFinish = nil
-            runInteractiveFinish(committed: pending.committed, velocity: pending.velocity, speed: pending.speed, onComplete: pending.onComplete)
+        if let pending = pendingInteractiveCommit {
+            pendingInteractiveCommit = nil
+            runInteractiveFinish(committed: true, velocity: pending.velocity, speed: pending.speed, onComplete: pending.onComplete)
         }
     }
 
@@ -572,7 +565,14 @@ final class SpaceTransitionAnimator {
             return
         }
         if !interactiveReady {
-            pendingInteractiveFinish = (committed, velocity, speed, onComplete)
+            // Nothing has been presented yet. A late capture must not flash a
+            // cancelled drag on screen or block the next gesture while it loads.
+            guard committed else {
+                cancel()
+                onComplete(false)
+                return
+            }
+            pendingInteractiveCommit = (velocity, speed, onComplete)
             return
         }
         runInteractiveFinish(committed: committed, velocity: velocity, speed: speed, onComplete: onComplete)
@@ -764,7 +764,7 @@ final class SpaceTransitionAnimator {
         interactiveReady = false
         latestInteractiveProgress = 0
         renderedInteractiveProgress = 0
-        pendingInteractiveFinish = nil
+        pendingInteractiveCommit = nil
         isSpaceCurrentCheck = nil
         liveStripDeltaLookup = nil
         onTargetLandedHandler = nil
