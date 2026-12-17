@@ -561,6 +561,8 @@ class GestureInterceptor: NSObject, ObservableObject {
         let lifted = report.lifted
         let outputs = pipeline.process(report, at: timestamp, pointerButtonDown: pointerDown)
 
+        var suppressDiscreteThisFrame = suppressDiscreteForGesture
+
         // Handle `.began` synchronously BEFORE drag queries so any finishing horizontal
         // glide closes cleanly and speculative snapshot prefetch starts at t = 0ms.
         var deliveredBeganSync = false
@@ -585,6 +587,9 @@ class GestureInterceptor: NSObject, ObservableObject {
                 let prevPlan = interactiveDrag.activePlan
                 let liftActions = interactiveDrag.finishOnLift(at: timestamp)
                 let overlayActions = overlayDrag.finishOnLift(at: timestamp)
+                if !liftActions.isEmpty || !overlayActions.isEmpty {
+                    suppressDiscreteThisFrame = true
+                }
                 executeInteractiveActions(liftActions, plan: prevPlan)
                 executeOverlayActions(overlayActions)
                 endMotionIfActive(notify: liftActions.isEmpty && overlayActions.isEmpty)
@@ -638,6 +643,7 @@ class GestureInterceptor: NSObject, ObservableObject {
                 }
                 if !liftActions.isEmpty || !overlayActions.isEmpty {
                     suppressDiscreteForGesture = true
+                    suppressDiscreteThisFrame = true
                 }
                 executeInteractiveActions(liftActions, plan: interactiveDrag.activePlan ?? prevPlan ?? interactiveDrag.lastActivePlan)
                 executeOverlayActions(overlayActions)
@@ -688,6 +694,7 @@ class GestureInterceptor: NSObject, ObservableObject {
                     if interactiveDrag.isActive || !actions.isEmpty {
                         handledByHorizontal = true
                         suppressDiscreteForGesture = true
+                        suppressDiscreteThisFrame = true
                         if !motionDetectedForGesture {
                             motionDetectedForGesture = true
                             onSwipeMotionDetected?()
@@ -714,6 +721,7 @@ class GestureInterceptor: NSObject, ObservableObject {
                     }
                     if overlayDrag.isActive || !overlayActions.isEmpty {
                         suppressDiscreteForGesture = true
+                        suppressDiscreteThisFrame = true
                         if !motionDetectedForGesture {
                             motionDetectedForGesture = true
                             onSwipeMotionDetected?()
@@ -739,6 +747,9 @@ class GestureInterceptor: NSObject, ObservableObject {
             let prevPlan = interactiveDrag.activePlan
             let liftActions = interactiveDrag.finishOnLift(at: timestamp)
             let overlayActions = overlayDrag.finishOnLift(at: timestamp)
+            if !liftActions.isEmpty || !overlayActions.isEmpty {
+                suppressDiscreteThisFrame = true
+            }
             executeInteractiveActions(liftActions, plan: prevPlan)
             executeOverlayActions(overlayActions)
             endMotionIfActive(notify: liftActions.isEmpty && overlayActions.isEmpty)
@@ -789,7 +800,7 @@ class GestureInterceptor: NSObject, ObservableObject {
         #endif
 
         // Discrete `.swipe` fallback may post a burst of gestures; keep that async.
-        let suppressDiscrete = suppressDiscreteForGesture
+        let suppressDiscrete = suppressDiscreteThisFrame || suppressDiscreteForGesture
         for output in outputs {
             if deliveredBeganSync, case .began = output { continue }
             if suppressDiscrete, case .swipe = output { continue }
@@ -1081,8 +1092,8 @@ class GestureInterceptor: NSObject, ObservableObject {
             self.processTouchReport(TouchReport(touching: frameContacts(progress: 0), beganCount: 3, lifted: false), at: t0, pointerDown: false)
 
             for i in 1...frames {
-                if Task.isCancelled { return }
                 try? await Task.sleep(nanoseconds: stepNs)
+                guard !Task.isCancelled else { return }
                 let frac: Float
                 if mode == "cancel" {
                     // Drag out to peak at 60%, then drift back toward 0 before lift.
