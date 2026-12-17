@@ -620,7 +620,7 @@ class SpaceManager: ObservableObject {
         }
         let sign: Double = right ? 1 : -1
         let rampSteps = speed == .smooth ? 6 : 4
-        let targetProgress = 0.58
+        let targetProgress = SwipeResponse.glideTarget
         guard strafe_post_dock_swipe_phase(1, 0, 0, point) else { throw SpaceSwitchCoordinator.Failure.postFailed }
         do {
             for step in 1...rampSteps {
@@ -631,10 +631,13 @@ class SpaceManager: ObservableObject {
                 guard strafe_post_dock_swipe_phase(2, sign * targetProgress * eased, 0, point) else {
                     throw SpaceSwitchCoordinator.Failure.postFailed
                 }
-                try await Task.sleep(nanoseconds: speed.rampNanoseconds / UInt64(rampSteps))
+                if step < rampSteps {
+                    try await Task.sleep(nanoseconds: speed.rampNanoseconds / UInt64(rampSteps))
+                }
             }
-            // Crisp exit velocity past 0.55 lets WindowServer glide smoothly and quickly without snapping.
-            guard strafe_post_dock_swipe_phase(4, sign * targetProgress, sign * 20.0, point) else {
+            // Match the interactive release so queued swipes don't wait for a slow Dock spring.
+            let velocity = sign * SwipeResponse.glideVelocity(speed: speed)
+            guard strafe_post_dock_swipe_phase(4, sign * targetProgress, velocity, point) else {
                 throw SpaceSwitchCoordinator.Failure.postFailed
             }
         } catch {

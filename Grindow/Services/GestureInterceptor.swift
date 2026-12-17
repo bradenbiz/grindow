@@ -854,7 +854,7 @@ class GestureInterceptor: NSObject, ObservableObject {
                     let sign: Double = progress >= 0 ? 1 : -1
                     let target = sign * SwipeResponse.glideTarget
                     let speed = AppSettings.shared.transitionSpeed
-                    let glideVelocity = sign * min(48.0, max(abs(velocity), speed == .quick ? 36.0 : 28.0))
+                    let glideVelocity = sign * min(48.0, max(abs(velocity), SwipeResponse.glideVelocity(speed: speed)))
                     pendingGlide = (point, target, glideVelocity)
                     horizontalGlideID &+= 1
                     let myID = horizontalGlideID

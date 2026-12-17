@@ -616,7 +616,10 @@ enum SwipeResponse {
     static let highlight = 0.10
     static let glideThreshold = 0.56
     static let glideTarget = 0.65
-    static let glideDuration = 0.032
+
+    static func glideVelocity(speed: TransitionSpeed) -> Double {
+        speed == .quick ? 36 : 28
+    }
 
     static func commits(progress: Double, velocity: Double, pulledBack: Bool = false) -> Bool {
         let dist = abs(progress)
