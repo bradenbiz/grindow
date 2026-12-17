@@ -43,6 +43,22 @@ class AppSettings: ObservableObject {
         didSet { defaults.set(transitionSpeed.rawValue, forKey: "transitionSpeed") }
     }
 
+    static let swipeSpeedRange = 0.5...2.0
+    static let edgeDistanceRange = 0.0...0.14
+
+    @Published var swipeSpeed: Double {
+        didSet { defaults.set(swipeSpeed, forKey: Keys.swipeSpeed) }
+    }
+
+    @Published var edgeBounceDistance: Double {
+        didSet { defaults.set(edgeBounceDistance, forKey: Keys.edgeBounceDistance) }
+    }
+
+    func resetSwipeAdjustments() {
+        swipeSpeed = 1
+        edgeBounceDistance = SwipeResponse.defaultEdgeDistance
+    }
+
     // These ID-only keys are read for migration, never used to store new edits.
     private var gridLayout: [UInt64]
     private var spaceNames: [String: String]
@@ -147,6 +163,8 @@ class AppSettings: ObservableObject {
     @Published private(set) var launchAtLoginStatusNote: String?
 
     private enum Keys {
+        static let swipeSpeed = "swipeSpeed"
+        static let edgeBounceDistance = "edgeBounceDistance"
         static let edgeBehavior = "edgeBehavior"
         static let gridRows = "gridRows"
         static let gridColumns = "gridColumns"
@@ -224,6 +242,12 @@ class AppSettings: ObservableObject {
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
+        func value(_ key: String, in range: ClosedRange<Double>, fallback: Double) -> Double {
+            guard let saved = defaults.object(forKey: key) as? Double, range.contains(saved) else { return fallback }
+            return saved
+        }
+        swipeSpeed = value(Keys.swipeSpeed, in: Self.swipeSpeedRange, fallback: 1)
+        edgeBounceDistance = value(Keys.edgeBounceDistance, in: Self.edgeDistanceRange, fallback: SwipeResponse.defaultEdgeDistance)
         let edgeRaw = defaults.string(forKey: Keys.edgeBehavior) ?? EdgeBehavior.stop.rawValue
         self.edgeBehavior = EdgeBehavior(rawValue: edgeRaw) ?? .stop
         self.gridRows = defaults.object(forKey: Keys.gridRows) as? Int ?? 2
@@ -278,6 +302,7 @@ class AppSettings: ObservableObject {
         displayLayouts = [:]
         displayLayoutColumns = [:]
         transitionSpeed = .instant
+        resetSwipeAdjustments()
         edgeBehavior = .stop
         gridRows = 2
         gridColumns = 3

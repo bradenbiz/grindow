@@ -33,6 +33,32 @@ struct SettingsView: View {
                 trackpadStatusRow
             }
 
+            Section("Swipe Motion") {
+                Picker("Transition", selection: $settings.transitionSpeed) {
+                    ForEach(TransitionSpeed.allCases, id: \.self) { speed in
+                        Text(speed.rawValue.capitalized).tag(speed)
+                    }
+                }
+
+                if settings.transitionSpeed == .instant {
+                    Text("Choose Quick or Smooth to adjust swipe speed and edge bounce distance.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    motionSlider("Swipe speed", value: $settings.swipeSpeed, range: AppSettings.swipeSpeedRange,
+                                 step: 0.1, readout: settings.swipeSpeed.formatted(.number.precision(.fractionLength(1))) + "×")
+                    motionSlider("Edge bounce distance", value: $settings.edgeBounceDistance, range: AppSettings.edgeDistanceRange,
+                                 step: 0.005, readout: settings.edgeBounceDistance == 0 ? "Off" :
+                                    settings.edgeBounceDistance.formatted(.percent.precision(.fractionLength(0...1))))
+                    Text("Speed controls how quickly a swipe finishes after lift. Edge distance limits how far the screen moves at the edge of the grid.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Button("Reset Swipe Adjustments") { settings.resetSwipeAdjustments() }
+                        .controlSize(.small)
+                        .disabled(settings.swipeSpeed == 1 && settings.edgeBounceDistance == SwipeResponse.defaultEdgeDistance)
+                }
+            }
+
             Section("Keyboard Shortcuts") {
                 Toggle("Navigate grid with arrow keys", isOn: $settings.hotkeysEnabled)
 
@@ -65,15 +91,6 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                Picker("Transition speed", selection: $settings.transitionSpeed) {
-                    ForEach(TransitionSpeed.allCases, id: \.self) { speed in
-                        Text(speed.rawValue.capitalized).tag(speed)
-                    }
-                }
-                Text("Smooth and Quick follow your swipe. With Screen Recording, Grindow keeps previews of visited Spaces in memory until you lock your Mac. Unseen Spaces show their names.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-
                 Toggle("Stay on empty Desktops", isOn: $settings.stayOnEmptyDesktops)
                 Text("Stops macOS from pulling you back to another Space when switching to an empty Desktop.")
                     .font(.caption)
@@ -105,6 +122,10 @@ struct SettingsView: View {
                     .controlSize(.small)
                 }
 
+                Text("With Screen Recording, Grindow keeps previews of visited Spaces in memory until you lock your Mac. Unseen Spaces show their names.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
                 Toggle("Enable Grindow", isOn: $settings.isEnabled)
                 Toggle("Launch at Login", isOn: $settings.launchAtLogin)
                 if let note = settings.launchAtLoginStatusNote {
@@ -127,6 +148,22 @@ struct SettingsView: View {
         .onAppear {
             gestureSetup.refresh()
             settings.refreshLaunchAtLoginStatus()
+        }
+    }
+
+    private func motionSlider(_ title: String, value: Binding<Double>, range: ClosedRange<Double>,
+                              step: Double, readout: String) -> some View {
+        LabeledContent(title) {
+            HStack {
+                Slider(value: value, in: range, step: step) { Text(title) }
+                    .labelsHidden()
+                    .accessibilityValue(Text(readout))
+                    .frame(maxWidth: 200)
+                Text(readout)
+                    .monospacedDigit()
+                    .frame(width: 52, alignment: .trailing)
+                    .accessibilityHidden(true)
+            }
         }
     }
 

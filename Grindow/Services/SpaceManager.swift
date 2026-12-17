@@ -619,7 +619,9 @@ class SpaceManager: ObservableObject {
             return
         }
         let sign: Double = right ? 1 : -1
+        let rate = AppSettings.shared.swipeSpeed
         let rampSteps = speed == .smooth ? 6 : 4
+        let rampInterval = UInt64(Double(speed.rampNanoseconds) / rate / Double(rampSteps))
         let targetProgress = SwipeResponse.glideTarget
         guard strafe_post_dock_swipe_phase(1, 0, 0, point) else { throw SpaceSwitchCoordinator.Failure.postFailed }
         do {
@@ -632,11 +634,11 @@ class SpaceManager: ObservableObject {
                     throw SpaceSwitchCoordinator.Failure.postFailed
                 }
                 if step < rampSteps {
-                    try await Task.sleep(nanoseconds: speed.rampNanoseconds / UInt64(rampSteps))
+                    try await Task.sleep(nanoseconds: rampInterval)
                 }
             }
             // Match the interactive release so queued swipes don't wait for a slow Dock spring.
-            let velocity = sign * SwipeResponse.glideVelocity(speed: speed)
+            let velocity = sign * SwipeResponse.glideVelocity(speed: speed, rate: rate)
             guard strafe_post_dock_swipe_phase(4, sign * targetProgress, velocity, point) else {
                 throw SpaceSwitchCoordinator.Failure.postFailed
             }

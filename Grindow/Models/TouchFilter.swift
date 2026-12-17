@@ -616,9 +616,11 @@ enum SwipeResponse {
     static let highlight = 0.10
     static let glideThreshold = 0.56
     static let glideTarget = 0.65
+    static let defaultEdgeDistance = 0.055
 
-    static func glideVelocity(speed: TransitionSpeed) -> Double {
-        speed == .quick ? 36 : 28
+    static func glideVelocity(speed: TransitionSpeed, rate: Double, release: Double = 0) -> Double {
+        let base = max(abs(release), speed == .quick ? 36.0 : 28.0)
+        return base * rate
     }
 
     static func commits(progress: Double, velocity: Double, pulledBack: Bool = false) -> Bool {
@@ -636,15 +638,14 @@ enum SwipeResponse {
         return dist >= 0.035 && abs(velocity) >= minimumVelocity && progress.sign == velocity.sign
     }
 
-    /// Velocity-coupled duration for an overlay commit slide-out (`0.052s...0.155s`):
-    /// faster flicks finish proportionally faster so the slide never lags behind the user's hand.
-    static func commitSlideDuration(remaining: Double, velocity: Double, speed: TransitionSpeed) -> TimeInterval {
+    /// Adjust the preset after accounting for finger speed and remaining travel.
+    static func commitSlideDuration(remaining: Double, velocity: Double, speed: TransitionSpeed, rate: Double = 1) -> TimeInterval {
         let clampedRemaining = max(0.05, min(1.0, remaining))
         let base: TimeInterval = (speed == .smooth) ? 0.145 : 0.092
         let minDur: TimeInterval = (speed == .smooth) ? 0.072 : 0.052
         let maxDur: TimeInterval = (speed == .smooth) ? 0.155 : 0.100
         let speedFactor = 1.0 / (1.0 + max(0.0, abs(velocity) - 1.0) * 0.14)
-        return max(minDur, min(maxDur, base * sqrt(clampedRemaining) * speedFactor))
+        return max(minDur, min(maxDur, base * sqrt(clampedRemaining) * speedFactor)) / rate
     }
 
     /// Filters touching + ended contacts to already-tracked fingers with sane deltas
@@ -992,7 +993,7 @@ struct InteractiveOverlayDrag {
         case finished(plan: InteractiveOverlayPlan, progress: Double, velocity: Double, committed: Bool)
     }
 
-    let edgeRubberBandLimit = 0.055
+    var edgeRubberBandLimit = SwipeResponse.defaultEdgeDistance
 
     private(set) var activePlan: InteractiveOverlayPlan?
     var isActive: Bool { activePlan != nil }
@@ -1232,7 +1233,7 @@ struct InteractiveOverlayDrag {
             // Start at rest when the axis locks. Resist from the first
             // visible movement instead of applying the full swipe gain.
             let excess = max(0, signedDelta - SwipeResponse.lockDelta)
-            return edgeRubberBandLimit * (1 - exp(-0.42 * excess / edgeRubberBandLimit))
+            return edgeRubberBandLimit * (1 - exp(-0.42 * excess / SwipeResponse.defaultEdgeDistance))
         }
         return min(1, max(0, signedDelta * SwipeResponse.gain))
     }

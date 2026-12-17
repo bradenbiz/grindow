@@ -566,6 +566,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         let displayID = activeSwipeDisplayID ?? spaceManager.cursorDisplayID() ?? spaceManager.selectedDisplayID
         guard let plan = cachedOverlayPlans[displayID]?[direction] else { return .unavailable }
+        if plan.targetSpaceID == nil && settings.edgeBounceDistance == 0 { return .unavailable }
         guard !spaceManager.isExposeActiveCached() else { return .unavailable }
         return .ready(plan)
     }
@@ -695,7 +696,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             swipeLog.log("\(source, privacy: .public) \(String(describing: direction), privacy: .public) [\(displayName, privacy: .public)]: \(current.row),\(current.column) -> \(targetPosition.row),\(targetPosition.column) (space \(navigationID) -> \(id))")
         } else {
             swipeLog.log("\(source, privacy: .public) \(String(describing: direction), privacy: .public) [\(displayName, privacy: .public)]: \(current.row),\(current.column) at the edge (\(self.settings.edgeBehavior.rawValue, privacy: .public))")
-            if settings.edgeBehavior == .bounce && settings.showBounceAnimation {
+            if settings.edgeBehavior == .bounce && settings.showBounceAnimation && settings.edgeBounceDistance > 0 {
                 let targetScreen = spaceManager.screen(forDisplayUUID: spaceManager.selectedDisplayID)
                 BounceOverlayController.shared.showBounce(direction: direction, on: targetScreen)
             }

@@ -725,6 +725,64 @@ final class TouchFilterTests: XCTestCase {
         XCTAssertNotNil(pipeline.lastAccepted)
     }
 
+    func testSwipeAdjustmentsPersistAndResetIndependentlyOfPreset() throws {
+        let suite = "Grindow.SwipeTests.\(UUID().uuidString)"
+        let prefs = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { prefs.removePersistentDomain(forName: suite) }
+        let settings = AppSettings(defaults: prefs)
+        XCTAssertEqual(settings.swipeSpeed, 1)
+        XCTAssertEqual(settings.edgeBounceDistance, 0.055)
+        settings.transitionSpeed = .quick
+        settings.swipeSpeed = 1.6
+        settings.edgeBounceDistance = 0
+        let restored = AppSettings(defaults: prefs)
+        XCTAssertEqual(restored.swipeSpeed, 1.6)
+        XCTAssertEqual(restored.edgeBounceDistance, 0)
+        restored.resetSwipeAdjustments()
+        let reset = AppSettings(defaults: prefs)
+        XCTAssertEqual(reset.transitionSpeed, .quick)
+        XCTAssertEqual(reset.swipeSpeed, 1)
+        XCTAssertEqual(reset.edgeBounceDistance, 0.055)
+
+        prefs.set(0.0, forKey: "swipeSpeed")
+        prefs.set(2.0, forKey: "edgeBounceDistance")
+        let invalid = AppSettings(defaults: prefs)
+        XCTAssertEqual(invalid.swipeSpeed, 1)
+        XCTAssertEqual(invalid.edgeBounceDistance, 0.055)
+    }
+
+    func testSwipeSpeedScalesOverlayAndNativeRelease() {
+        for preset in [TransitionSpeed.smooth, .quick] {
+            let base = SwipeResponse.commitSlideDuration(remaining: 0.7, velocity: 4, speed: preset)
+            let native = SwipeResponse.glideVelocity(speed: preset, rate: 1)
+            for rate in [0.5, 1.0, 2.0] {
+                XCTAssertEqual(SwipeResponse.commitSlideDuration(remaining: 0.7, velocity: 4, speed: preset, rate: rate),
+                               base / rate, accuracy: 0.0001)
+                XCTAssertEqual(SwipeResponse.glideVelocity(speed: preset, rate: rate), native * rate)
+            }
+        }
+    }
+
+    func testEdgeDistanceScalesOnlyRubberBandTravel() throws {
+        func travel(limit: Double, target: UInt64?) throws -> Double {
+            var drag = InteractiveOverlayDrag()
+            drag.edgeRubberBandLimit = limit
+            let plan = InteractiveOverlayPlan(displayID: "D", originSpaceID: 3, direction: .down,
+                                              targetSpaceID: target, stripDelta: 0, pointX: 0, pointY: 0)
+            _ = drag.update(contacts: threeRest, at: 1, invertSwipes: true) { _ in plan }
+            let actions = drag.update(contacts: moved(threeRest, dy: 0.16), at: 1.06, invertSwipes: true) { _ in plan }
+            guard case .began(_, let progress) = try XCTUnwrap(actions.first) else {
+                XCTFail("Expected a drag")
+                return -1
+            }
+            return progress
+        }
+        let normal = try travel(limit: 0.055, target: nil)
+        XCTAssertEqual(try travel(limit: 0, target: nil), 0)
+        XCTAssertEqual(try travel(limit: 0.11, target: nil), normal * 2, accuracy: 0.0001)
+        XCTAssertEqual(try travel(limit: 0, target: 45), try travel(limit: 0.14, target: 45))
+    }
+
     func testCommitSlideDurationScalesSnappilyWithVelocityAndRemaining() {
         let slowSmooth = SwipeResponse.commitSlideDuration(remaining: 0.85, velocity: 0.5, speed: .smooth)
         let fastSmooth = SwipeResponse.commitSlideDuration(remaining: 0.85, velocity: 6.0, speed: .smooth)

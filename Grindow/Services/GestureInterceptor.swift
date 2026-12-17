@@ -587,6 +587,7 @@ class GestureInterceptor: NSObject, ObservableObject {
         for output in outputs {
             if case .began = output {
                 closeHorizontalGlide(cancelled: false)
+                overlayDrag.edgeRubberBandLimit = AppSettings.shared.edgeBounceDistance
                 onGestureBegan?()
                 deliveredBeganSync = true
             }
@@ -842,9 +843,10 @@ class GestureInterceptor: NSObject, ObservableObject {
             case .changed(let progress):
                 _ = strafe_post_dock_swipe_phase(strafe_gesture_phase_changed(), progress, 0, point)
             case .ended(let progress, let velocity, let outcome):
+                let rate = AppSettings.shared.swipeSpeed
                 if abs(progress) >= SwipeResponse.glideThreshold {
                     // Already well past halfway: crisp velocity lets WindowServer glide cleanly to 100%.
-                    _ = strafe_post_dock_swipe_phase(strafe_gesture_phase_ended(), progress, velocity, point)
+                    _ = strafe_post_dock_swipe_phase(strafe_gesture_phase_ended(), progress, velocity * rate, point)
                     onInteractiveHorizontalFinished?(outcome)
                 } else {
                     // Publish the committed destination IMMEDIATELY at t=0ms so HUD highlight
@@ -854,13 +856,13 @@ class GestureInterceptor: NSObject, ObservableObject {
                     let sign: Double = progress >= 0 ? 1 : -1
                     let target = sign * SwipeResponse.glideTarget
                     let speed = AppSettings.shared.transitionSpeed
-                    let glideVelocity = sign * min(48.0, max(abs(velocity), SwipeResponse.glideVelocity(speed: speed)))
+                    let glideVelocity = sign * SwipeResponse.glideVelocity(speed: speed, rate: rate, release: velocity)
                     pendingGlide = (point, target, glideVelocity)
                     horizontalGlideID &+= 1
                     let myID = horizontalGlideID
                     horizontalGlideTask?.cancel()
                     let steps = (speed == .quick || abs(progress) >= 0.45) ? 2 : 3
-                    let stepInterval: TimeInterval = 0.008
+                    let stepInterval: TimeInterval = 0.008 / rate
                     horizontalGlideTask = Task { @MainActor [weak self] in
                         for step in 1...steps {
                             guard let self, !Task.isCancelled, self.horizontalGlideID == myID else {

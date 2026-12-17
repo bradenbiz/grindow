@@ -383,7 +383,7 @@ final class SpaceTransitionAnimator {
         isAnimatingCommitOut = true
         commitSwitchConfirmed = true
         let generation = activeGeneration
-        let duration: CFTimeInterval = (speed == .smooth) ? 0.135 : 0.085
+        let duration: CFTimeInterval = (speed == .smooth ? 0.135 : 0.085) / AppSettings.shared.swipeSpeed
         let target = SpaceSlide(direction: direction, size: window.frame.size).translation(1)
 
         animateLayer(layer, from: CATransform3DIdentity, to: target, duration: duration, generation: generation) { [weak self] in
@@ -615,7 +615,8 @@ final class SpaceTransitionAnimator {
         isAnimatingCancelBack = false
         commitSwitchConfirmed = false
         let remaining = max(0.05, 1.0 - renderedInteractiveProgress)
-        let duration = SwipeResponse.commitSlideDuration(remaining: remaining, velocity: velocity, speed: speed)
+        let duration = SwipeResponse.commitSlideDuration(remaining: remaining, velocity: velocity, speed: speed,
+                                                         rate: AppSettings.shared.swipeSpeed)
         let target = SpaceSlide(direction: direction, size: window.frame.size).translation(1)
 
         var slideFinished = false
