@@ -992,7 +992,7 @@ struct InteractiveOverlayDrag {
         case finished(plan: InteractiveOverlayPlan, progress: Double, velocity: Double, committed: Bool)
     }
 
-    var edgeRubberBandLimit: Double = 0.14
+    let edgeRubberBandLimit = 0.055
 
     private(set) var activePlan: InteractiveOverlayPlan?
     var isActive: Bool { activePlan != nil }
@@ -1228,12 +1228,13 @@ struct InteractiveOverlayDrag {
         case .left:
             signedDelta = invertSwipes ? isoDX : -isoDX
         }
-        let raw = max(0.0, signedDelta * SwipeResponse.gain)
         if plan.targetSpaceID == nil {
-            // Smooth Apple-style damped edge rubber-banding.
-            return edgeRubberBandLimit * (1.0 - exp(-raw / edgeRubberBandLimit))
+            // Start at rest when the axis locks. Resist from the first
+            // visible movement instead of applying the full swipe gain.
+            let excess = max(0, signedDelta - SwipeResponse.lockDelta)
+            return edgeRubberBandLimit * (1 - exp(-0.42 * excess / edgeRubberBandLimit))
         }
-        return min(1.0, raw)
+        return min(1, max(0, signedDelta * SwipeResponse.gain))
     }
 
     private mutating func resetTrackingOnly() {

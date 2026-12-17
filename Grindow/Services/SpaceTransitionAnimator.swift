@@ -594,12 +594,14 @@ final class SpaceTransitionAnimator {
         let currentTransform = layer.presentation()?.transform ?? layer.transform
 
         guard committed, let targetID = plan.targetSpaceID else {
-            // Cancel or edge rubber-band: crisp spring back to 0 — ZERO Space switches posted,
-            // and immediately interruptible by any new swipe!
+            // A stretched edge is nearly at rest on lift. Ease into the
+            // return without the high initial velocity of a committed swipe.
             isAnimatingCancelBack = true
             pendingCancelCompletion = { onComplete(false) }
-            let duration: CFTimeInterval = max(0.080, min(0.135, renderedInteractiveProgress * 0.25 + 0.075))
-            animateLayer(layer, from: currentTransform, to: CATransform3DIdentity, duration: duration, generation: generation) { [weak self] in
+            let edge = plan.targetSpaceID == nil
+            let duration = edge ? 0.170 : max(0.080, min(0.135, renderedInteractiveProgress * 0.25 + 0.075))
+            animateLayer(layer, from: currentTransform, to: CATransform3DIdentity,
+                         duration: duration, generation: generation, returningFromEdge: edge) { [weak self] in
                 guard let self, self.activeGeneration == generation else { return }
                 let completion = self.pendingCancelCompletion
                 self.pendingCancelCompletion = nil
@@ -790,6 +792,7 @@ final class SpaceTransitionAnimator {
         to: CATransform3D,
         duration: CFTimeInterval,
         generation: UInt64,
+        returningFromEdge: Bool = false,
         completion: @escaping @MainActor () -> Void
     ) {
         CATransaction.begin()
@@ -804,8 +807,9 @@ final class SpaceTransitionAnimator {
         let anim = CABasicAnimation(keyPath: "transform")
         anim.fromValue = NSValue(caTransform3D: from)
         anim.toValue = NSValue(caTransform3D: to)
-        // Fast immediate takeoff matching finger momentum, silky deceleration with zero overshoot.
-        anim.timingFunction = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.30, 1.0)
+        anim.timingFunction = returningFromEdge
+            ? CAMediaTimingFunction(controlPoints: 0.22, 0, 0.24, 1)
+            : CAMediaTimingFunction(controlPoints: 0.16, 1, 0.30, 1)
         anim.duration = duration
         anim.fillMode = .forwards
         anim.isRemovedOnCompletion = false

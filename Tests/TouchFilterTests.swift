@@ -490,11 +490,18 @@ final class TouchFilterTests: XCTestCase {
             pointY: 500
         )
         _ = drag.update(contacts: threeRest, at: 2.00, invertSwipes: true) { _ in edgePlan }
-        _ = drag.update(contacts: moved(threeRest, dy: -0.03), at: 2.02, invertSwipes: true) { _ in edgePlan }
+        let first = drag.update(contacts: moved(threeRest, dy: -0.012), at: 2.01, invertSwipes: true) { _ in edgePlan }
+        guard case .began(_, let start)? = first.first else { return XCTFail("Expected edge lock") }
+        XCTAssertLessThan(start, 0.002, "Crossing the lock threshold should barely move the screen")
+        let flick = drag.update(contacts: moved(threeRest, dy: -0.16), at: 2.04, invertSwipes: true) { _ in edgePlan }
+        guard case .changed(let travel)? = flick.first else { return XCTFail("Expected edge travel") }
+        XCTAssertGreaterThan(travel, 0.02)
+        XCTAssertLessThan(travel, 0.04, "An ordinary edge flick should reveal only a narrow strip")
         let stretched = drag.update(contacts: moved(threeRest, dy: -0.35), at: 2.06, invertSwipes: true) { _ in edgePlan }
         if case .changed(let prog)? = stretched.first {
             XCTAssertGreaterThan(prog, 0.05)
             XCTAssertLessThan(prog, drag.edgeRubberBandLimit)
+            XCTAssertLessThan(prog, 0.055)
         } else {
             XCTFail("Expected damped edge progress")
         }
