@@ -102,11 +102,12 @@ final class SwipeGridOverlayController {
         panel?.orderFrontRegardless()
     }
 
-    /// Instantiates the panel off-screen at launch so ScreenCaptureKit can exclude its window ID.
+    /// Instantiates and pre-lays out the panel off-screen at launch so ScreenCaptureKit
+    /// excludes its window ID and the very first swipe has zero SwiftUI cold-start stall.
     func ensurePanelCreated() {
-        if panel == nil {
-            _ = makePanel()
-        }
+        let p = panel ?? makePanel()
+        p.setFrame(NSRect(x: -10000, y: -10000, width: 200, height: 120), display: false)
+        p.layoutIfNeeded()
     }
 
     func hide() {

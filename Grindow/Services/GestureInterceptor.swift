@@ -108,7 +108,7 @@ class GestureInterceptor: NSObject, ObservableObject {
     private var overlayDrag = InteractiveOverlayDrag()
     private var horizontalGlideTask: Task<Void, Never>?
     private var horizontalGlideID: UInt64 = 0
-    private var pendingGlide: (point: CGPoint, target: Double, outcome: InteractiveHorizontalOutcome)?
+    private var pendingGlide: (point: CGPoint, target: Double)?
     /// Flushes a missed `.ended` lift if `TouchFilter` held a short/empty frame and silence follows.
     private var liftFlushTask: Task<Void, Never>?
     private var suppressDiscreteForGesture = false
@@ -660,6 +660,14 @@ class GestureInterceptor: NSObject, ObservableObject {
                 let invert = AppSettings.shared.invertSwipes
                 var handledByHorizontal = interactiveDrag.isActive
 
+                // If a previous horizontal drag's 32ms early-lift glide is still finishing
+                // while fresh 3-finger input arrives, close it cleanly first so WindowServer
+                // receives Swipe 1's Ended strictly before Swipe 2's Began.
+                if accepted.touches.count == ThreeFingerSwipeRecognizer.fingerCount,
+                   !interactiveDrag.isActive, !overlayDrag.isActive, pendingGlide != nil {
+                    closeHorizontalGlide(cancelled: false)
+                }
+
                 if !overlayDrag.isActive {
                     let prevPlan = interactiveDrag.activePlan
                     let actions = interactiveDrag.update(
@@ -784,8 +792,8 @@ class GestureInterceptor: NSObject, ObservableObject {
     }
 
     /// A second touch can start during the tail of an already committed
-    /// swipe. Close the native stream and publish its destination before
-    /// looking up the next gesture's neighbors.
+    /// swipe. Close the native stream immediately so WindowServer receives
+    /// Swipe 1's Ended strictly before Swipe 2's Began.
     private func closeHorizontalGlide(cancelled: Bool = false) {
         guard let glide = pendingGlide else { return }
         pendingGlide = nil
@@ -798,7 +806,6 @@ class GestureInterceptor: NSObject, ObservableObject {
         }
         let velocity: Double = glide.target > 0 ? 30 : -30
         _ = strafe_post_dock_swipe_phase(strafe_gesture_phase_ended(), glide.target, velocity, glide.point)
-        onInteractiveHorizontalFinished?(glide.outcome)
     }
 
     private func executeInteractiveActions(_ actions: [InteractiveHorizontalDrag.Action], plan: InteractiveHorizontalPlan?) {
@@ -820,14 +827,13 @@ class GestureInterceptor: NSObject, ObservableObject {
                     _ = strafe_post_dock_swipe_phase(strafe_gesture_phase_ended(), progress, velocity, point)
                     onInteractiveHorizontalFinished?(outcome)
                 } else {
-                    // Brisk early lift: smoothly glide Changed past glideTarget over ~32ms (4x8ms @ 120Hz),
-                    // then end cleanly so WindowServer never rebounds or snaps awkwardly.
-                    if let targetID = outcome.targetSpaceID {
-                        onInteractiveHorizontalPreview?(targetID)
-                    }
+                    // Publish the committed destination IMMEDIATELY at t=0ms so HUD highlight
+                    // and cached plans update before any rapid follow-up swipe can query them,
+                    // while smoothly gliding Changed past glideTarget over ~32ms (4x8ms @ 120Hz).
+                    onInteractiveHorizontalFinished?(outcome)
                     let sign: Double = progress >= 0 ? 1 : -1
                     let target = sign * SwipeResponse.glideTarget
-                    pendingGlide = (point, target, outcome)
+                    pendingGlide = (point, target)
                     horizontalGlideID &+= 1
                     let myID = horizontalGlideID
                     horizontalGlideTask?.cancel()
