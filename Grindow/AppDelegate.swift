@@ -603,10 +603,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             } else {
                 self.spaceManager.selectDisplay(plan.displayID)
-                self.spaceManager.clearPendingInteractiveTarget(for: plan.displayID)
+                // A pullback or edge bounce never registered a destination.
+                // It may overlap a native slide whose target is still pending.
+                if committed, let targetID = plan.targetSpaceID,
+                   self.spaceManager.hasPendingInteractiveTarget(targetID, onDisplay: plan.displayID) {
+                    self.spaceManager.clearPendingInteractiveTarget(for: plan.displayID)
+                }
                 self.syncGridToSystem()
                 if self.settings.showSwipeGrid && !self.gestureInterceptor.isTrackingSwipe {
-                    self.swipeOverlay.updateHighlight(spaceID: self.spaceManager.activeSpaceID)
+                    self.swipeOverlay.updateHighlight(spaceID: self.spaceManager.navigationSpaceID)
                     self.swipeOverlay.scheduleDismiss()
                 }
             }

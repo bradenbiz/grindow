@@ -100,6 +100,31 @@ final class TouchFilterTests: XCTestCase {
         )
     }
 
+    func testStaggeredLiftCannotStartAnotherDragWithTheSameFingers() {
+        var pipeline = SwipeInputPipeline()
+        func feed(_ contacts: [TouchPoint], began: Int = 0, lifted: Bool = false, at t: Double) -> [SwipeInputPipeline.Output] {
+            pipeline.process(TouchReport(touching: contacts, beganCount: began, lifted: lifted),
+                             at: t, pointerButtonDown: false)
+        }
+        let end = moved(threeRest, dx: -0.12)
+        XCTAssertEqual(feed(threeRest, began: 3, at: 1), [.began])
+        XCTAssertEqual(feed(end, at: 1.060), [.swipe(.left, nativeDockPassedThrough: false)])
+        XCTAssertEqual(feed(Array(end.prefix(2)), lifted: true, at: 1.070), [])
+        XCTAssertEqual(pipeline.lastAccepted?.touches.count, 2) // finish the first drag
+
+        // One fingertip touches again as the other two roll off the pad.
+        let tail = Array(end.prefix(2)) + [TouchPoint(id: 4, x: 0.48, y: 0.5)]
+        XCTAssertEqual(feed(tail, began: 1, at: 1.078), [])
+        XCTAssertNil(pipeline.lastAccepted, "The interactive path must not start a second drag")
+        XCTAssertEqual(feed(moved(tail, dx: -0.10), at: 1.086), [])
+        XCTAssertNil(pipeline.lastAccepted)
+
+        // A genuinely new set of contacts can reverse immediately, even with a missed lift.
+        let fresh = threeRest.map { TouchPoint(id: $0.id + 10, x: $0.x, y: $0.y) }
+        XCTAssertEqual(feed(fresh, began: 3, at: 1.095), [.began])
+        XCTAssertEqual(feed(moved(fresh, dx: 0.12), at: 1.120), [.swipe(.right, nativeDockPassedThrough: false)])
+    }
+
     func testMidSwipePartialReportDoesNotClearFourFingerLatch() {
         var pipeline = SwipeInputPipeline()
         let four = threeRest + [TouchPoint(id: 4, x: 0.7, y: 0.5)]
@@ -534,6 +559,20 @@ final class TouchFilterTests: XCTestCase {
         }
         XCTAssertTrue(committed, "Fast flick with lift deceleration must commit instead of bouncing back")
         XCTAssertGreaterThan(vel, 1.0)
+    }
+
+    func testGentleFlickNearTenPercentCommitsWithoutMakingSmallMovementsTwitchy() {
+        // Release measured on the MacBook trackpad. A short stroke with the
+        // same speed, a slow drift, and a deliberate reversal should still cancel.
+        for sign in [-1.0, 1.0] {
+            let progress = sign * 0.097
+            let velocity = sign * 0.71
+            XCTAssertTrue(SwipeResponse.commits(progress: progress, velocity: velocity))
+            XCTAssertFalse(SwipeResponse.commits(progress: sign * 0.04, velocity: velocity))
+            XCTAssertFalse(SwipeResponse.commits(progress: sign * 0.108, velocity: sign * 0.27))
+            XCTAssertFalse(SwipeResponse.commits(progress: progress, velocity: -velocity))
+            XCTAssertFalse(SwipeResponse.commits(progress: progress, velocity: velocity, pulledBack: true))
+        }
     }
 
     func testIntentionalPullbackAndLongPauseCancelCleanly() {

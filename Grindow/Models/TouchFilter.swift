@@ -115,6 +115,7 @@ struct TouchFilter {
     private var lastIDs: Set<Int32> = []
     private var shortSince: TimeInterval?
     private var lastReportAt: TimeInterval?
+    private var liftingThreeFingers = false
 
     /// True when a transient short/empty non-lift report is currently being held.
     var isHoldingShortReport: Bool { shortSince != nil }
@@ -124,6 +125,7 @@ struct TouchFilter {
         lastIDs.removeAll(keepingCapacity: true)
         shortSince = nil
         lastReportAt = nil
+        liftingThreeFingers = false
     }
 
     func areAllNew(_ touching: [TouchPoint]) -> Bool {
@@ -134,9 +136,7 @@ struct TouchFilter {
     /// Returns the touches to act on, or `nil` when skipping a transient partial report.
     mutating func filter(_ report: TouchReport, at timestamp: TimeInterval) -> AcceptedTouches? {
         if let last = lastReportAt, timestamp < last || (timestamp - last) > staleSeconds {
-            lastCount = 0
-            lastIDs.removeAll(keepingCapacity: true)
-            shortSince = nil
+            reset()
         }
         lastReportAt = timestamp
 
@@ -151,6 +151,19 @@ struct TouchFilter {
             if (timestamp - since) < partialHoldSeconds {
                 return nil
             }
+        }
+
+        // The first real lift finishes both kinds of drag. A fingertip can land
+        // again while the others roll off. Don't start another swipe from that
+        // same hand, or block a fresh set of fingers with a time-based cooldown.
+        let fingers = ThreeFingerSwipeRecognizer.fingerCount
+        if count == 0 || restart || allNew || count > fingers {
+            liftingThreeFingers = false
+        } else if report.lifted && lastCount == fingers && count < fingers {
+            liftingThreeFingers = true
+        } else if liftingThreeFingers && count == fingers {
+            shortSince = nil
+            return nil
         }
 
         lastCount = count
@@ -614,7 +627,10 @@ enum SwipeResponse {
         if dist >= 0.20 {
             return true
         }
-        return dist >= 0.035 && abs(velocity) >= 0.75 && progress.sign == velocity.sign
+        // Allow a gentler flick after clear travel, keeping the stricter
+        // velocity floor for short movements near the initial lock.
+        let minimumVelocity = dist >= 0.09 ? 0.70 : 0.75
+        return dist >= 0.035 && abs(velocity) >= minimumVelocity && progress.sign == velocity.sign
     }
 
     /// Velocity-coupled duration for an overlay commit slide-out (`0.052s...0.155s`):

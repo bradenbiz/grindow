@@ -563,6 +563,24 @@ class GestureInterceptor: NSObject, ObservableObject {
 
         var suppressDiscreteThisFrame = suppressDiscreteForGesture
 
+        // Finish the old drag before .began selects the new display. Both
+        // finish callbacks clear activeSwipeDisplayID, so running them later
+        // can send the next swipe to the display under the moving pointer.
+        if pipeline.lastAccepted?.restart == true {
+            closeHorizontalGlide(cancelled: false)
+            let prevPlan = interactiveDrag.activePlan
+            let liftActions = interactiveDrag.finishOnLift(at: timestamp)
+            let overlayActions = overlayDrag.finishOnLift(at: timestamp)
+            if !liftActions.isEmpty || !overlayActions.isEmpty {
+                suppressDiscreteThisFrame = true
+            }
+            executeInteractiveActions(liftActions, plan: prevPlan)
+            executeOverlayActions(overlayActions)
+            endMotionIfActive(notify: liftActions.isEmpty && overlayActions.isEmpty)
+            suppressDiscreteForGesture = false
+            discreteDispatchedForGesture = false
+        }
+
         // Handle `.began` synchronously BEFORE drag queries so any finishing horizontal
         // glide closes cleanly and speculative snapshot prefetch starts at t = 0ms.
         var deliveredBeganSync = false
@@ -579,23 +597,6 @@ class GestureInterceptor: NSObject, ObservableObject {
         if let accepted = pipeline.lastAccepted {
             liftFlushTask?.cancel()
             liftFlushTask = nil
-
-            if accepted.restart {
-                // Fresh fingers landed after a missed lift: finish (commit if qualified)
-                // instead of forcibly aborting & bouncing back the previous swipe!
-                closeHorizontalGlide(cancelled: false)
-                let prevPlan = interactiveDrag.activePlan
-                let liftActions = interactiveDrag.finishOnLift(at: timestamp)
-                let overlayActions = overlayDrag.finishOnLift(at: timestamp)
-                if !liftActions.isEmpty || !overlayActions.isEmpty {
-                    suppressDiscreteThisFrame = true
-                }
-                executeInteractiveActions(liftActions, plan: prevPlan)
-                executeOverlayActions(overlayActions)
-                endMotionIfActive(notify: liftActions.isEmpty && overlayActions.isEmpty)
-                suppressDiscreteForGesture = false
-                discreteDispatchedForGesture = false
-            }
 
             if pipeline.hasExtraFingers || pipeline.isPointerSuppressed || pointerDown {
                 let prevPlan = interactiveDrag.activePlan
