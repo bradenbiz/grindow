@@ -1,0 +1,17 @@
+{
+  "scenario": "swipe-then-scroll",
+  "frames": [
+    {"t":0.0,"touches":[{"id":1,"x":0.4,"y":0.5},{"id":2,"x":0.5,"y":0.5},{"id":3,"x":0.6,"y":0.5}],"beganCount":3,"lifted":false},
+    {"t":0.03,"touches":[{"id":1,"x":0.4,"y":0.61},{"id":2,"x":0.5,"y":0.61},{"id":3,"x":0.6,"y":0.61}],"beganCount":0,"lifted":false},
+    {"t":0.04,"touches":[],"beganCount":0,"lifted":true},
+    {"t":0.045,"scroll":{"dx":0,"dy":31,"phase":0,"momentum":1,"continuous":true,"hardware":true,"zoom":false}},
+    {"t":0.05,"scroll":{"dx":0,"dy":-11,"phase":1,"momentum":0,"continuous":true,"hardware":true,"zoom":false}},
+    {"t":0.05,"touches":[{"id":4,"x":0.4,"y":0.5},{"id":5,"x":0.5,"y":0.5}],"beganCount":2,"lifted":false},
+    {"t":0.06,"touches":[{"id":4,"x":0.4,"y":0.47},{"id":5,"x":0.5,"y":0.47}],"beganCount":0,"lifted":false},
+    {"t":0.061,"scroll":{"dx":0,"dy":-13,"phase":2,"momentum":0,"continuous":true,"hardware":true,"zoom":false}},
+    {"t":0.07,"touches":[],"beganCount":0,"lifted":true},
+    {"t":0.071,"scroll":{"dx":0,"dy":0,"phase":4,"momentum":0,"continuous":true,"hardware":true,"zoom":false}},
+    {"t":0.08,"scroll":{"dx":0,"dy":-7,"phase":0,"momentum":1,"continuous":true,"hardware":true,"zoom":false}},
+    {"t":0.09,"scroll":{"dx":0,"dy":0,"phase":0,"momentum":3,"continuous":true,"hardware":true,"zoom":false}}
+  ]
+}

@@ -26,8 +26,15 @@ class SpaceManager: ObservableObject {
     /// Tracks an in-flight Grindow switch so its own activeSpaceDidChange notification
     /// is not misclassified as an external macOS Space change.
     private var activeSwitchDisplayID: String?
+    /// Intended 2D navigation direction for the in-flight switch (used by
+    /// `SpaceTransitionAnimator` to slide vertically on row changes or horizontally
+    /// on multi-Space jumps).
+    private var activeSwitchDirection: SwipeDirection?
     /// Binds the empty-desktop yank guard strictly to an actual Grindow transition.
     private var pendingYankGuard: (displayID: String, targetSpaceID: UInt64, expiresAt: Date)?
+    /// Per-display expected destination Space while a just-committed interactive drag
+    /// is finishing its ~200–500ms animation (before macOS fires activeSpaceDidChange).
+    private var pendingInteractiveTargets: [String: (spaceID: UInt64, expiresAt: Date)] = [:]
     /// Per-display last observed active Space IDs for multi-monitor external change detection.
     private var lastObservedSpaceByDisplay: [String: UInt64] = [:]
 
@@ -39,14 +46,19 @@ class SpaceManager: ObservableObject {
             try await self.postSwipe(right: right, display: display, steps: steps)
         })
         worker.onProgress = { [weak self] in
-            self?.refreshSpaces()
-            self?.onChange?()
+            guard let self else { return }
+            self.refreshSpaces()
+            self.onChange?()
+            if SpaceTransitionAnimator.shared.isOverlayActive {
+                SpaceTransitionAnimator.shared.animateOut(speed: AppSettings.shared.transitionSpeed)
+            }
         }
         worker.onFinish = { [weak self] error in
             guard let self else { return }
             let finishedDisplayID = self.activeSwitchDisplayID
             self.isSwitching = false
             self.activeSwitchDisplayID = nil
+            self.activeSwitchDirection = nil
             self.lastError = error?.localizedDescription
             self.refreshSpaces()
             // Update only the completed switch's display baseline so an external
@@ -54,8 +66,17 @@ class SpaceManager: ObservableObject {
             if let finishedDisplayID,
                let finishedDisplay = self.displays.first(where: { $0.id == finishedDisplayID }) {
                 self.lastObservedSpaceByDisplay[finishedDisplayID] = finishedDisplay.currentSpaceID
+                if error == nil {
+                    SpaceTransitionAnimator.shared.rememberLanding(displayID: finishedDisplayID, spaceID: finishedDisplay.currentSpaceID)
+                }
             }
             self.onChange?()
+            if let error {
+                swipeLog.log("switch finished with error: \(error.localizedDescription, privacy: .public) (display=\(finishedDisplayID ?? "nil", privacy: .public) active=\(self.activeSpaceID))")
+                SpaceTransitionAnimator.shared.cancel()
+            } else if SpaceTransitionAnimator.shared.isOverlayActive {
+                SpaceTransitionAnimator.shared.animateOut(speed: AppSettings.shared.transitionSpeed)
+            }
             if error == nil {
                 self.guardAgainstEmptyDesktopYankIfMatched()
             } else {
@@ -108,7 +129,31 @@ class SpaceManager: ObservableObject {
         refreshSpaces()
         let currentByDisplay = Dictionary(uniqueKeysWithValues: displays.map { ($0.id, $0.currentSpaceID) })
         lastObservedSpaceByDisplay = currentByDisplay
-        onChange?()
+
+        // Clear any pending interactive target once macOS confirms arrival, it expires,
+        // or the display genuinely moved elsewhere outside an active Grindow transition.
+        let now = Date()
+        let overlayActive = SpaceTransitionAnimator.shared.isOverlayActive
+        var interactiveManagedDisplays = Set<String>()
+        for (displayID, pending) in pendingInteractiveTargets {
+            let current = currentByDisplay[displayID] ?? 0
+            let previous = previousByDisplay[displayID] ?? 0
+            if now > pending.expiresAt {
+                pendingInteractiveTargets.removeValue(forKey: displayID)
+            } else if current == pending.spaceID {
+                interactiveManagedDisplays.insert(displayID)
+                pendingInteractiveTargets.removeValue(forKey: displayID)
+            } else if !overlayActive && !isSwitching && previous != 0 && current != previous {
+                pendingInteractiveTargets.removeValue(forKey: displayID)
+            }
+        }
+
+        // While SpaceTransitionAnimator is actively switching/dragging/reverting underneath
+        // our frozen snapshot, never let the uncommitted intermediate notification hijack
+        // the HUD or overwrite the live plan cache.
+        if !SpaceTransitionAnimator.shared.isBlockingNewGesture {
+            onChange?()
+        }
 
         // Track switch ownership separately from the yank guard: only filter out
         // notifications belonging to a currently in-flight Grindow switch or the
@@ -117,7 +162,7 @@ class SpaceManager: ObservableObject {
         if let activeDisplay = activeSwitchDisplayID {
             grindowManagedDisplay = activeDisplay
         } else if let guardState = pendingYankGuard,
-                  Date() <= guardState.expiresAt,
+                  now <= guardState.expiresAt,
                   currentByDisplay[guardState.displayID] == guardState.targetSpaceID {
             grindowManagedDisplay = guardState.displayID
         } else {
@@ -126,11 +171,16 @@ class SpaceManager: ObservableObject {
 
         guardAgainstEmptyDesktopYankIfMatched()
 
+        if overlayActive { return }
+
         // Notify for any display whose active Space changed externally (including non-selected monitors).
         for display in displays {
             guard display.currentSpaceID != 0 else { continue }
             let previous = previousByDisplay[display.id] ?? 0
-            if previous != 0 && display.currentSpaceID != previous && display.id != grindowManagedDisplay {
+            if previous != 0
+                && display.currentSpaceID != previous
+                && display.id != grindowManagedDisplay
+                && !interactiveManagedDisplays.contains(display.id) {
                 onExternalSpaceChange?(display.id)
                 break
             }
@@ -167,14 +217,42 @@ class SpaceManager: ObservableObject {
         // Clear as soon as the target Space lands (whether desktop or full-screen)
         // so subsequent external switches on this display still trigger the HUD.
         pendingYankGuard = nil
+        protectEmptyDesktopIfNeeded(displayID: guardState.displayID, targetSpaceID: guardState.targetSpaceID)
+    }
+
+    /// Immediately protects a newly-landed empty Desktop Space from macOS's
+    /// workspaces-auto-swoosh yank (e.g. Finder pulling focus back to another Desktop).
+    func protectEmptyDesktopIfNeeded(displayID: String, targetSpaceID: UInt64) {
+        // Never activate Grindow if it has ANY visible normal window (e.g. Settings
+        // or Grid Layout) open on another Space — activating Grindow would cause macOS
+        // to yank straight back to the Space holding that window!
+        let hasVisibleNormalWindow = NSApp.windows.contains { window in
+            window.isVisible
+                && !(window is NSPanel)
+                && window.level == .normal
+                && !window.collectionBehavior.contains(.canJoinAllSpaces)
+        }
+
+        let liveDisplays = displays.isEmpty ? readDisplays() : displays
         guard AppSettings.shared.stayOnEmptyDesktops,
-              let landed = display.spaces.first(where: { $0.id == guardState.targetSpaceID }),
+              let display = liveDisplays.first(where: { $0.id == displayID }),
+              let landed = display.spaces.first(where: { $0.id == targetSpaceID }),
               landed.type == .desktop,
               NSApp.keyWindow == nil,
-              !strafe_space_has_windows(guardState.targetSpaceID) else {
+              !hasVisibleNormalWindow,
+              !strafe_space_has_windows(targetSpaceID) else {
             return
         }
-        NSApp.activate(ignoringOtherApps: true)
+        if #available(macOS 14.0, *) {
+            NSApp.activate()
+        } else {
+            NSApp.activate(ignoringOtherApps: true)
+        }
+        // Keep the guard armed briefly so if macOS's async activeSpaceDidChange arrives
+        // ~100ms after full-screen exit and tries to re-activate Finder, we block it again.
+        if pendingYankGuard == nil {
+            pendingYankGuard = (displayID: displayID, targetSpaceID: targetSpaceID, expiresAt: Date().addingTimeInterval(1.2))
+        }
     }
 
     private func uuid(for id: CGDirectDisplayID) -> String? {
@@ -190,7 +268,62 @@ class SpaceManager: ObservableObject {
         NSScreen.screens.first { screenID($0).flatMap { uuid(for: $0) } == display }
     }
 
-    private func readDisplays() -> [DisplaySpaces] {
+    func displayCenterPoint(forDisplayUUID display: String) -> CGPoint? {
+        guard let screen = self.screen(forDisplayUUID: display), let number = screenID(screen) else { return nil }
+        let bounds = CGDisplayBounds(number)
+        return CGPoint(x: bounds.midX, y: bounds.midY)
+    }
+
+    func screenAndDisplayNumber(forDisplayUUID display: String) -> (NSScreen, CGDirectDisplayID)? {
+        guard let screen = self.screen(forDisplayUUID: display), let number = screenID(screen) else { return nil }
+        return (screen, number)
+    }
+
+    func isLiveCurrentSpace(_ spaceID: UInt64, onDisplay displayID: String) -> Bool {
+        readDisplays().first(where: { $0.id == displayID })?.currentSpaceID == spaceID
+    }
+
+    /// Computes the live signed strip delta from `displayID`'s current Space to `targetSpaceID`.
+    func liveStripDelta(onDisplay displayID: String, to targetSpaceID: UInt64) -> Int? {
+        guard let display = readDisplays().first(where: { $0.id == displayID }),
+              let currentIdx = display.spaces.firstIndex(where: { $0.id == display.currentSpaceID }),
+              let targetIdx = display.spaces.firstIndex(where: { $0.id == targetSpaceID }) else {
+            return nil
+        }
+        return targetIdx - currentIdx
+    }
+
+    /// Returns the display's expected current Space ID, accounting for a just-committed
+    /// interactive drag whose WindowServer spring animation is still settling.
+    func effectiveCurrentSpaceID(for display: DisplaySpaces) -> UInt64 {
+        if let pending = pendingInteractiveTargets[display.id],
+           Date() <= pending.expiresAt,
+           display.spaces.contains(where: { $0.id == pending.spaceID }) {
+            return pending.spaceID
+        }
+        return display.currentSpaceID
+    }
+
+    /// Arms the empty-desktop yank guard and immediately advances the expected current
+    /// Space for `displayID` so rapid back-to-back swipes never reuse the previous Space's plan.
+    func recordInteractiveCommit(displayID: String, targetSpaceID: UInt64) {
+        let now = Date()
+        pendingInteractiveTargets[displayID] = (spaceID: targetSpaceID, expiresAt: now.addingTimeInterval(1.2))
+        pendingYankGuard = (displayID: displayID, targetSpaceID: targetSpaceID, expiresAt: now.addingTimeInterval(1.5))
+    }
+
+    func clearPendingInteractiveTarget(for displayID: String) {
+        pendingInteractiveTargets.removeValue(forKey: displayID)
+        if pendingYankGuard?.displayID == displayID {
+            pendingYankGuard = nil
+        }
+    }
+
+    func hasPendingInteractiveTarget(_ id: UInt64, onDisplay displayID: String) -> Bool {
+        pendingInteractiveTargets[displayID]?.spaceID == id
+    }
+
+    private func readDisplays(includeAppIdentities: Bool = false) -> [DisplaySpaces] {
         guard strafe_cgs_available(),
               let roster = CGSCopyManagedDisplaySpaces(CGSMainConnectionID(), nil) as? [[String: Any]] else { return [] }
         var connected: [String: String] = [:]
@@ -199,11 +332,16 @@ class SpaceManager: ObservableObject {
                 connected[id] = "\(index + 1): \(screen.localizedName)"
             }
         }
-        return DisplaySpaces.parse(roster, connected: connected, mainDisplayID: uuid(for: CGMainDisplayID()) ?? "")
+        // Avoid app identity lookups during the fast Space-switch polling loop.
+        return DisplaySpaces.parse(
+            roster, connected: connected, mainDisplayID: uuid(for: CGMainDisplayID()) ?? "",
+            resolveBundleID: includeAppIdentities ? { NSRunningApplication(processIdentifier: $0)?.bundleIdentifier } : nil
+        )
     }
 
     func refreshSpaces() {
-        displays = readDisplays()
+        displays = readDisplays(includeAppIdentities: true)
+        AppSettings.shared.updateSpaces(displays)
         if !displays.contains(where: { $0.id == selectedDisplayID }) {
             selectedDisplayID = displays.first?.id ?? ""
         }
@@ -231,6 +369,14 @@ class SpaceManager: ObservableObject {
         onChange?()
     }
 
+    /// Selects the display matching `screen`, if connected.
+    @discardableResult
+    func selectDisplay(for screen: NSScreen) -> String? {
+        guard let number = screenID(screen), let id = uuid(for: number) else { return nil }
+        selectDisplay(id)
+        return id
+    }
+
     /// Returns the UUID of the display currently under the pointer, without mutating state.
     func cursorDisplayID() -> String? {
         guard let point = CGEvent(source: nil)?.location else { return nil }
@@ -256,11 +402,22 @@ class SpaceManager: ObservableObject {
     }
 
     var navigationSpaceID: UInt64 {
-        coordinator.displayID == selectedDisplayID ? (coordinator.targetID ?? activeSpaceID) : activeSpaceID
+        if coordinator.displayID == selectedDisplayID, let target = coordinator.targetID {
+            return target
+        }
+        if let pending = pendingInteractiveTargets[selectedDisplayID], Date() <= pending.expiresAt {
+            return pending.spaceID
+        }
+        if let guardState = pendingYankGuard,
+           guardState.displayID == selectedDisplayID,
+           Date() <= guardState.expiresAt {
+            return guardState.targetSpaceID
+        }
+        return activeSpaceID
     }
 
     @discardableResult
-    func switchToSpace(id target: UInt64) -> Bool {
+    func switchToSpace(id target: UInt64, direction: SwipeDirection? = nil) -> Bool {
         guard AccessibilityHelper.shared.isAccessibilityGranted else {
             lastError = "Grant Accessibility access in Settings to switch Spaces."
             return false
@@ -280,6 +437,7 @@ class SpaceManager: ObservableObject {
             return false
         }
         activeSwitchDisplayID = selectedDisplayID
+        activeSwitchDirection = direction
         lastError = nil
         isSwitching = true
         return true
@@ -287,7 +445,10 @@ class SpaceManager: ObservableObject {
 
     func cancelSwitching() {
         activeSwitchDisplayID = nil
+        activeSwitchDirection = nil
         pendingYankGuard = nil
+        pendingInteractiveTargets.removeAll()
+        SpaceTransitionAnimator.shared.cancel()
         coordinator.cancel()
     }
 
@@ -336,6 +497,7 @@ class SpaceManager: ObservableObject {
     private func postSwipe(right: Bool, display: String, steps: Int) async throws {
         guard AccessibilityHelper.shared.isAccessibilityGranted, !strafe_is_expose_active(),
               let screen = self.screen(forDisplayUUID: display), let number = screenID(screen) else {
+            swipeLog.log("postSwipe unavailable (ax=\(AccessibilityHelper.shared.isAccessibilityGranted) expose=\(strafe_is_expose_active()) display=\(display, privacy: .public))")
             throw SpaceSwitchCoordinator.Failure.unavailable
         }
         // Arm the empty-desktop yank guard only when a real swipe is actually dispatched.
@@ -345,27 +507,48 @@ class SpaceManager: ObservableObject {
         let bounds = CGDisplayBounds(number)
         let point = CGPoint(x: bounds.midX, y: bounds.midY)
         let speed = AppSettings.shared.transitionSpeed
-        if steps > 1 || speed == .instant {
+
+        // For vertical row switches (or non-adjacent multi-Space jumps) in Smooth/Quick mode,
+        // freeze the current screen with ScreenCaptureKit, switch instantly underneath (hiding
+        // any intermediate horizontal Spaces), and smoothly slide the old screen away in `direction`.
+        let useDirectionalOverlay: Bool
+        if speed != .instant, let dir = activeSwitchDirection, (dir == .up || dir == .down || steps > 1) {
+            useDirectionalOverlay = await SpaceTransitionAnimator.shared.prepare(
+                screen: screen,
+                displayNumber: number,
+                direction: dir
+            )
+        } else {
+            useDirectionalOverlay = false
+        }
+
+        if useDirectionalOverlay || steps > 1 || speed == .instant {
             // A synchronous C loop posts the whole route before yielding. Verify
             // only after posting; do not deliberately present each intermediate Space.
             guard steps > 0, steps <= 128,
                   strafe_post_switch_gestures(right ? StrafeDirectionRight : StrafeDirectionLeft, UInt32(steps), point) else {
+                SpaceTransitionAnimator.shared.cancel()
                 throw SpaceSwitchCoordinator.Failure.postFailed
             }
             return
         }
         let sign: Double = right ? 1 : -1
+        let rampSteps = 8
+        let targetProgress = 0.58
         guard strafe_post_dock_swipe_phase(1, 0, 0, point) else { throw SpaceSwitchCoordinator.Failure.postFailed }
         do {
-            for step in 1...6 {
+            for step in 1...rampSteps {
                 try Task.checkCancellation()
-                let fraction = Double(step) / 6
-                guard strafe_post_dock_swipe_phase(2, sign * 0.35 * fraction, sign * 130 * fraction, point) else {
+                let t = Double(step) / Double(rampSteps)
+                // Smooth ease-out curve, velocity = 0 during Changed (matches macOS native Dock swipes).
+                let eased = 1.0 - pow(1.0 - t, 2.0)
+                guard strafe_post_dock_swipe_phase(2, sign * targetProgress * eased, 0, point) else {
                     throw SpaceSwitchCoordinator.Failure.postFailed
                 }
-                try await Task.sleep(nanoseconds: speed.rampNanoseconds / 6)
+                try await Task.sleep(nanoseconds: speed.rampNanoseconds / UInt64(rampSteps))
             }
-            guard strafe_post_dock_swipe_phase(4, sign * 0.35, sign * 130, point) else {
+            // Gentle exit velocity past 0.50 lets WindowServer glide smoothly instead of snapping.
+            guard strafe_post_dock_swipe_phase(4, sign * targetProgress, sign * 6.0, point) else {
                 throw SpaceSwitchCoordinator.Failure.postFailed
             }
         } catch {

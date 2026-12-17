@@ -9,7 +9,7 @@ license notices are in `Grindow/Vendor/Strafe/README.md` and `LICENSE`; the
 license ships in app Resources.
 
 ### Trackpad input & gesture handling
-- **Split two-tap architecture (`GestureInterceptor`):**
+- **Separate event taps (`GestureInterceptor`):**
   1. A **listen-only** `CGEventTap` on `NSEvent.EventType.gesture` and pointer
      buttons reads indirect, non-resting finger contacts via `NSEvent.allTouches()`
      (public API only; no MultitouchSupport) with zero cursor latency.
@@ -20,6 +20,10 @@ license ships in app Resources.
      while 3 fingers are active, letting 4-finger Mission Control / App Exposé /
      Space swipes, Magic Mouse gestures, Mission Control navigation, and
      Grindow's own tagged synthetic bursts pass through untouched.
+  3. A normally disabled scroll tap filters vertical trackpad movement during
+     a Grindow vertical swipe, including staggered finger lifts and trailing
+     momentum. A new two-finger scroll can start immediately. Mouse wheel
+     ticks, synthetic input and Control-scroll zoom pass through.
 - **Hardened touch filtering (`TouchFilter` + `SwipeInputPipeline`):**
   - Ignores transient mid-swipe empty/partial `allTouches()` reports (holding
     short reports for 150 ms unless `.ended`/`.cancelled` is reported) so swipes

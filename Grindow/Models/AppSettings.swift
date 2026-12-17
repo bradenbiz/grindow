@@ -42,28 +42,78 @@ class AppSettings: ObservableObject {
     @Published var transitionSpeed: TransitionSpeed = .instant {
         didSet { defaults.set(transitionSpeed.rawValue, forKey: "transitionSpeed") }
     }
-    @Published var displayLayouts: [String: [UInt64]] = [:] {
-        didSet { defaults.set(try? JSONEncoder().encode(displayLayouts), forKey: "displayLayouts") }
-    }
 
-    /// Column count each display's saved layout was arranged with, so a later
-    /// column change keeps every Space in its row and column.
-    @Published var displayLayoutColumns: [String: Int] = [:] {
-        didSet { defaults.set(try? JSONEncoder().encode(displayLayoutColumns), forKey: "displayLayoutColumns") }
+    // These ID-only keys are read for migration, never used to store new edits.
+    private var gridLayout: [UInt64]
+    private var spaceNames: [String: String]
+    private var displayLayouts: [String: [UInt64]] = [:]
+    private var displayLayoutColumns: [String: Int] = [:]
+    private var layouts: [String: SavedSpaceLayout] = [:]
+    private var liveSpaces: [String: [SpaceInfo]] = [:]
+    private var matches: [String: SavedSpaceLayout.Match] = [:]
+
+    func updateSpaces(_ displays: [DisplaySpaces]) {
+        let next = Dictionary(displays.map { ($0.id, $0.spaces) }, uniquingKeysWith: { first, _ in first })
+        guard next != liveSpaces else { return }
+        liveSpaces = next
+        matches.removeAll()
+        for (display, spaces) in next where !spaces.isEmpty {
+            if var saved = layouts[display] {
+                let match = saved.resolve(spaces)
+                matches[display] = match
+                saved.refreshUUIDs(using: match, spaces: spaces)
+                if saved != layouts[display] { persist(saved, for: display) }
+                continue
+            }
+
+            // Upgrade only IDs that still have a known owner. An empty or
+            // incomplete login roster cannot tell us what missing IDs meant.
+            let live = spaces.map(\.id)
+            let old: [UInt64] = displayLayouts[display] ?? gridLayout.filter { $0 == 0 || live.contains($0) }
+            var names: [UInt64: String] = [:]
+            for id in live { names[id] = spaceNames[String(id)] }
+            let occupied = old.filter { $0 != 0 }
+            guard !occupied.isEmpty || !names.isEmpty else { continue }
+            let ids = Self.reconcile(saved: old, liveIDs: live)
+            if occupied.allSatisfy(live.contains) {
+                store(SavedSpaceLayout(columns: displayLayoutColumns[display] ?? gridColumns,
+                                       ids: ids, spaces: spaces, names: names), for: display)
+            } else {
+                matches[display] = .init(ids: ids, names: names)
+            }
+        }
     }
 
     func layout(for display: String, liveIDs: [UInt64]) -> [UInt64] {
-        let legacy: [UInt64] = gridLayout.filter { $0 == 0 || liveIDs.contains($0) }
-        var saved: [UInt64] = displayLayouts[display] ?? legacy
-        if let savedColumns = displayLayoutColumns[display] {
-            saved = Self.reflow(saved, from: savedColumns, to: gridColumns)
-        }
-        return Self.reconcile(saved: saved, liveIDs: liveIDs)
+        let ids = matches[display]?.ids ?? []
+        let columns = layouts[display]?.columns ?? displayLayoutColumns[display] ?? gridColumns
+        return Self.reconcile(saved: Self.reflow(ids, from: columns, to: gridColumns), liveIDs: liveIDs)
     }
 
-    func saveLayout(_ grid: [[UInt64]], for display: String) {
-        displayLayoutColumns[display] = grid.first?.count ?? gridColumns
-        displayLayouts[display] = grid.flatMap { $0 }
+    func saveLayout(_ grid: [[UInt64]], for display: String, autoArrange: Bool = false) {
+        guard let columns = grid.first?.count, columns > 0, let spaces = liveSpaces[display],
+              !spaces.isEmpty else { return }
+        let ids = grid.flatMap { $0 }
+        // An asynchronous drop can finish after a screen has disconnected.
+        guard ids.filter({ $0 != 0 }).sorted() == spaces.map(\.id).sorted() else { return }
+        let saved = SavedSpaceLayout(columns: columns, ids: ids, spaces: spaces,
+                                     names: matches[display]?.names ?? [:])
+        store(saved, for: display, keepMissing: !autoArrange)
+    }
+
+    private func store(_ layout: SavedSpaceLayout, for display: String, keepMissing: Bool = true) {
+        guard let spaces = liveSpaces[display], layout.columns > 0 else { return }
+        var saved = layout
+        if keepMissing, let previous = layouts[display], let match = matches[display] {
+            saved.keepMissingCells(from: previous, match: match)
+        }
+        matches[display] = saved.resolve(spaces)
+        persist(saved, for: display)
+    }
+
+    private func persist(_ layout: SavedSpaceLayout, for display: String) {
+        layouts[display] = layout
+        if let data = try? JSONEncoder().encode(layouts) { defaults.set(data, forKey: Keys.layouts) }
     }
 
     /// Re-cuts a row-major layout for a new column count, keeping each Space at
@@ -91,7 +141,7 @@ class AppSettings: ObservableObject {
         return result
     }
 
-    private let defaults = UserDefaults.standard
+    private let defaults: UserDefaults
     private var isSyncingLaunchAtLogin = true
 
     @Published private(set) var launchAtLoginStatusNote: String?
@@ -101,6 +151,7 @@ class AppSettings: ObservableObject {
         static let gridRows = "gridRows"
         static let gridColumns = "gridColumns"
         static let gridLayout = "gridLayout"
+        static let layouts = "spaceLayoutsV2"
         static let isEnabled = "isEnabled"
         static let launchAtLogin = "launchAtLogin"
         static let showBounceAnimation = "showBounceAnimation"
@@ -124,14 +175,6 @@ class AppSettings: ObservableObject {
 
     @Published var gridColumns: Int {
         didSet { defaults.set(gridColumns, forKey: Keys.gridColumns) }
-    }
-
-    /// Serialized grid layout: flat array of space IDs in row-major order.
-    @Published var gridLayout: [UInt64] {
-        didSet {
-            let data = try? JSONEncoder().encode(gridLayout)
-            defaults.set(data, forKey: Keys.gridLayout)
-        }
     }
 
     @Published var isEnabled: Bool {
@@ -179,16 +222,8 @@ class AppSettings: ObservableObject {
         didSet { defaults.set(hasShownFirstRunGuide, forKey: Keys.hasShownFirstRunGuide) }
     }
 
-    /// Custom user-assigned names per space. Keys are space IDs as strings
-    /// (JSON-friendly); empty / missing entries fall back to the auto label.
-    @Published var spaceNames: [String: String] {
-        didSet {
-            let data = try? JSONEncoder().encode(spaceNames)
-            defaults.set(data, forKey: Keys.spaceNames)
-        }
-    }
-
-    private init() {
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         let edgeRaw = defaults.string(forKey: Keys.edgeBehavior) ?? EdgeBehavior.stop.rawValue
         self.edgeBehavior = EdgeBehavior(rawValue: edgeRaw) ?? .stop
         self.gridRows = defaults.object(forKey: Keys.gridRows) as? Int ?? 2
@@ -224,10 +259,22 @@ class AppSettings: ObservableObject {
         if let data = defaults.data(forKey: "displayLayoutColumns"),
            let columns = try? JSONDecoder().decode([String: Int].self, from: data) { displayLayoutColumns = columns }
 
+        if let data = defaults.data(forKey: Keys.layouts),
+           let decoded = try? JSONDecoder().decode([String: SavedSpaceLayout].self, from: data) {
+            layouts = decoded.filter { $0.value.columns > 0 }
+        }
+
         isSyncingLaunchAtLogin = false
     }
 
     func resetToDefaults() {
+        layouts.removeAll()
+        matches.removeAll()
+        defaults.removeObject(forKey: Keys.layouts)
+        defaults.removeObject(forKey: Keys.gridLayout)
+        defaults.removeObject(forKey: Keys.spaceNames)
+        defaults.removeObject(forKey: "displayLayouts")
+        defaults.removeObject(forKey: "displayLayoutColumns")
         displayLayouts = [:]
         displayLayoutColumns = [:]
         transitionSpeed = .instant
@@ -307,16 +354,26 @@ class AppSettings: ObservableObject {
     // MARK: - Per-space names
 
     func customName(forSpaceID id: UInt64) -> String? {
-        let raw = spaceNames[String(id)]?.trimmingCharacters(in: .whitespaces)
-        return (raw?.isEmpty == false) ? raw : nil
+        for match in matches.values {
+            if let name = match.names[id] { return name }
+        }
+        return nil
     }
 
     func setCustomName(_ name: String?, forSpaceID id: UInt64) {
-        let trimmed = name?.trimmingCharacters(in: .whitespaces) ?? ""
-        if trimmed.isEmpty {
-            spaceNames.removeValue(forKey: String(id))
+        guard id != 0, let (display, spaces) = liveSpaces.first(where: {
+            $0.value.contains(where: { $0.id == id })
+        }) else { return }
+        let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let newName = trimmed.isEmpty ? nil : trimmed
+        if var saved = layouts[display], let i = matches[display]?.ids.firstIndex(of: id) {
+            saved.cells[i]?.customName = newName
+            store(saved, for: display)
         } else {
-            spaceNames[String(id)] = trimmed
+            let ids = layout(for: display, liveIDs: spaces.map(\.id))
+            var names = matches[display]?.names ?? [:]
+            names[id] = newName
+            store(SavedSpaceLayout(columns: gridColumns, ids: ids, spaces: spaces, names: names), for: display)
         }
     }
 }

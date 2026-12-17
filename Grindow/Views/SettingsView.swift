@@ -70,7 +70,7 @@ struct SettingsView: View {
                         Text(speed.rawValue.capitalized).tag(speed)
                     }
                 }
-                Text("Adjacent switches support smooth sliding; multi-Space jumps switch in one instant burst.")
+                Text("Smooth and Quick follow your swipe. With Screen Recording, Grindow keeps previews of visited Spaces in memory until you lock your Mac. Unseen Spaces show their names.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
@@ -90,6 +90,19 @@ struct SettingsView: View {
                     Spacer()
                     Button("Open Accessibility…") { permissions.requestAccessibility() }
                         .controlSize(.small)
+                }
+
+                HStack {
+                    Label(
+                        permissions.isScreenRecordingGranted ? "Screen Recording enabled" : "Screen Recording (vertical slides)",
+                        systemImage: permissions.isScreenRecordingGranted ? "checkmark.circle.fill" : "rectangle.on.rectangle"
+                    )
+                    .foregroundStyle(permissions.isScreenRecordingGranted ? .green : .secondary)
+                    Spacer()
+                    Button(permissions.isScreenRecordingGranted ? "Open Settings…" : "Enable…") {
+                        SpaceTransitionAnimator.shared.requestScreenRecording()
+                    }
+                    .controlSize(.small)
                 }
 
                 Toggle("Enable Grindow", isOn: $settings.isEnabled)

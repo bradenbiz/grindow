@@ -22,47 +22,93 @@ final class SwipeGridOverlayController {
     private var dismissal: Task<Void, Never>?
     private var displayID: String?
 
-    func show(grid: SpaceGrid, manager: SpaceManager) {
+    func show(grid: SpaceGrid, manager: SpaceManager, highlightedSpaceID: UInt64? = nil) {
+        present(grid: grid, manager: manager, highlightedSpaceID: highlightedSpaceID)
+        scheduleDismiss(afterNanoseconds: 520_000_000)
+    }
+
+    /// Shows the HUD immediately when a 3-finger swipe starts and keeps it visible
+    /// while fingers remain down (with a safety timeout in case a lift is missed).
+    func showHeld(grid: SpaceGrid, manager: SpaceManager, highlightedSpaceID: UInt64? = nil) {
+        present(grid: grid, manager: manager, highlightedSpaceID: highlightedSpaceID)
+        scheduleDismiss(afterNanoseconds: 2_500_000_000)
+    }
+
+    /// Updates the highlighted cell on an already-visible HUD without resetting its frame.
+    func updateHighlight(spaceID: UInt64) {
+        guard displayID != nil, presentation.isVisible else { return }
+        if presentation.selectedID != spaceID {
+            presentation.selectedID = spaceID
+        }
+    }
+
+    func scheduleDismiss(afterNanoseconds delay: UInt64 = 520_000_000) {
+        guard displayID != nil else { return }
+        dismissal?.cancel()
+        dismissal = Task { [weak self] in
+            do {
+                try await Task.sleep(nanoseconds: delay)
+                self?.presentation.isVisible = false
+                try await Task.sleep(nanoseconds: 140_000_000)
+                self?.hide()
+            } catch { /* Another swipe or highlight update restarted the timer. */ }
+        }
+    }
+
+    private func present(grid: SpaceGrid, manager: SpaceManager, highlightedSpaceID: UInt64?) {
         guard let screen = manager.screen(forDisplayUUID: manager.selectedDisplayID) else { return }
         dismissal?.cancel()
         displayID = manager.selectedDisplayID
-        update(grid: grid, manager: manager)
+        update(grid: grid, manager: manager, highlightedSpaceID: highlightedSpaceID)
 
         let panel = panel ?? makePanel()
         let naturalSize = SwipeGridOverlayView.naturalSize(rows: grid.rows, columns: grid.columns)
         let scale = min(
             1,
-            min(520, screen.visibleFrame.width * 0.62) / naturalSize.width,
-            min(400, screen.visibleFrame.height * 0.62) / naturalSize.height
+            min(300, screen.visibleFrame.width * 0.34) / naturalSize.width,
+            min(210, screen.visibleFrame.height * 0.30) / naturalSize.height
         )
         let size = CGSize(width: naturalSize.width * scale, height: naturalSize.height * scale)
+        // Sit quietly near the bottom-center (like macOS's volume HUD) instead of blocking center content.
+        let bottomMargin = max(44, screen.visibleFrame.height * 0.08)
         panel.setFrame(NSRect(
             x: screen.visibleFrame.midX - size.width / 2,
-            y: screen.visibleFrame.midY - size.height / 2,
+            y: screen.visibleFrame.minY + bottomMargin,
             width: size.width,
             height: size.height
         ), display: true)
         panel.orderFrontRegardless()
         presentation.isVisible = true
-
-        dismissal = Task { [weak self] in
-            do {
-                try await Task.sleep(nanoseconds: 850_000_000)
-                self?.presentation.isVisible = false
-                try await Task.sleep(nanoseconds: 180_000_000)
-                self?.hide()
-            } catch { /* Another swipe restarted the timer. */ }
-        }
     }
 
     /// Refresh only an existing HUD so background refreshes don't summon it unexpectedly.
-    func update(grid: SpaceGrid, manager: SpaceManager) {
+    func update(grid: SpaceGrid, manager: SpaceManager, highlightedSpaceID: UInt64? = nil) {
         guard displayID != nil else { return }
         guard displayID == manager.selectedDisplayID else { hide(); return }
         presentation.cells = grid.grid
         presentation.spaces = manager.spaces
-        presentation.selectedID = manager.navigationSpaceID
+        presentation.selectedID = highlightedSpaceID ?? manager.navigationSpaceID
         presentation.isSwitching = manager.isSwitching
+        if presentation.isVisible {
+            panel?.orderFrontRegardless()
+        }
+    }
+
+    func bringToFrontIfVisible() {
+        guard displayID != nil, presentation.isVisible else { return }
+        panel?.orderFrontRegardless()
+    }
+
+    /// Instantiates the panel off-screen at launch so ScreenCaptureKit can exclude its window ID.
+    func ensurePanelCreated() {
+        if panel == nil {
+            _ = makePanel()
+        }
+    }
+
+    /// Temporarily excludes the HUD from ScreenCaptureKit snapshots without any visible blink on screen.
+    func setExcludedFromCapture(_ excluded: Bool) {
+        panel?.sharingType = excluded ? .none : .readOnly
     }
 
     func hide() {
@@ -86,9 +132,16 @@ final class SwipeGridOverlayController {
         panel.ignoresMouseEvents = true
         panel.hidesOnDeactivate = false
         panel.isReleasedWhenClosed = false
-        panel.level = .statusBar
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
-        panel.contentView = NSHostingView(rootView: SwipeGridOverlayView(presentation: presentation))
+        // Keep the ordinary AppKit fallback just above the transition window.
+        panel.level = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 1)
+        panel.collectionBehavior = [.canJoinAllSpaces, .canJoinAllApplications, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+        panel.animationBehavior = .none
+        let hosting = NSHostingView(rootView: SwipeGridOverlayView(presentation: presentation))
+        hosting.sizingOptions = []
+        panel.contentView = hosting
+        if panel.windowNumber > 0 {
+            strafe_pin_overlay_window(CGWindowID(panel.windowNumber))
+        }
         self.panel = panel
         return panel
     }
@@ -103,8 +156,8 @@ struct SwipeGridOverlayView: View {
         let safeCols = max(1, columns)
         let safeRows = max(1, rows)
         return CGSize(
-            width: CGFloat(safeCols) * 92 + 40,
-            height: CGFloat(safeRows) * 64 + 74
+            width: CGFloat(safeCols) * 57 + 20,
+            height: CGFloat(safeRows) * 39 + 42
         )
     }
 
@@ -114,10 +167,10 @@ struct SwipeGridOverlayView: View {
             let natural = Self.naturalSize(rows: presentation.cells.count, columns: columns)
             let scale = min(geometry.size.width / natural.width, geometry.size.height / natural.height)
 
-            VStack(spacing: 14) {
-                VStack(spacing: 8) {
+            VStack(spacing: 8) {
+                VStack(spacing: 5) {
                     ForEach(presentation.cells.indices, id: \.self) { row in
-                        HStack(spacing: 8) {
+                        HStack(spacing: 5) {
                             ForEach(presentation.cells[row].indices, id: \.self) { column in
                                 cell(presentation.cells[row][column])
                             }
@@ -125,20 +178,20 @@ struct SwipeGridOverlayView: View {
                     }
                 }
 
-                HStack(spacing: 6) {
+                HStack(spacing: 4) {
                     if let selectedInfo, selectedInfo.type == .fullscreen {
                         Image(systemName: "arrow.up.left.and.arrow.down.right")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(.white.opacity(0.75))
+                            .font(.system(size: 8, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.6))
                     }
                     Text(caption)
-                        .font(.system(size: 13, weight: .semibold, design: .rounded))
-                        .foregroundStyle(.white.opacity(0.92))
+                        .font(.system(size: 11, weight: .medium, design: .rounded))
+                        .foregroundStyle(.white.opacity(0.8))
                         .lineLimit(1)
                         .truncationMode(.tail)
                 }
             }
-            .padding(20)
+            .padding(12)
             .frame(width: natural.width, height: natural.height)
             .background {
                 if reduceTransparency {
@@ -147,15 +200,15 @@ struct SwipeGridOverlayView: View {
                     HUDMaterial()
                 }
             }
-            .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
             .overlay(
-                RoundedRectangle(cornerRadius: 22, style: .continuous)
-                    .strokeBorder(.white.opacity(0.18), lineWidth: 1)
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(.white.opacity(0.12), lineWidth: 1)
             )
             .scaleEffect(scale, anchor: .topLeading)
-            .opacity(presentation.isVisible ? 1 : 0)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.16), value: presentation.isVisible)
-            .animation(reduceMotion ? nil : .spring(response: 0.22, dampingFraction: 0.82), value: presentation.selectedID)
+            .opacity(presentation.isVisible ? 0.86 : 0)
+            .animation(reduceMotion || presentation.isVisible ? nil : .easeOut(duration: 0.13), value: presentation.isVisible)
+            .animation(reduceMotion ? nil : .spring(response: 0.2, dampingFraction: 0.86), value: presentation.selectedID)
         }
         .allowsHitTesting(false)
     }
@@ -165,8 +218,7 @@ struct SwipeGridOverlayView: View {
     }
 
     private var caption: String {
-        let label = selectedInfo?.label ?? "Spaces"
-        return presentation.isSwitching ? "Switching to \(label)" : label
+        selectedInfo?.label ?? "Spaces"
     }
 
     private func cell(_ id: UInt64) -> some View {
@@ -175,45 +227,40 @@ struct SwipeGridOverlayView: View {
         let customName = info.flatMap { AppSettings.shared.customName(forSpaceID: $0.id) }
 
         return ZStack {
-            RoundedRectangle(cornerRadius: 11, style: .continuous)
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
                 .fill(selected
-                      ? Color.white.opacity(0.94)
-                      : (info == nil ? Color.white.opacity(0.035) : Color.white.opacity(0.13)))
+                      ? Color.white.opacity(0.84)
+                      : (info == nil ? Color.white.opacity(0.03) : Color.white.opacity(0.11)))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
                         .strokeBorder(
-                            selected ? Color.white : (info == nil ? Color.white.opacity(0.06) : Color.white.opacity(0.12)),
-                            lineWidth: selected ? 1.5 : 1
+                            selected ? Color.white.opacity(0.9) : (info == nil ? Color.white.opacity(0.05) : Color.white.opacity(0.10)),
+                            lineWidth: selected ? 1 : 0.75
                         )
                 )
-                .shadow(color: selected ? Color.white.opacity(0.28) : .clear, radius: 6, y: 1)
 
             if let info {
                 if let customName {
-                    Text(String(customName.prefix(8)))
-                        .font(.system(size: 13, weight: .semibold, design: .rounded))
+                    Text(String(customName.prefix(7)))
+                        .font(.system(size: 10, weight: .semibold, design: .rounded))
                         .lineLimit(1)
-                        .foregroundStyle(selected ? Color.black.opacity(0.88) : Color.white.opacity(0.88))
-                        .padding(.horizontal, 6)
+                        .foregroundStyle(selected ? Color.black.opacity(0.85) : Color.white.opacity(0.82))
+                        .padding(.horizontal, 4)
                 } else if info.type == .fullscreen {
-                    VStack(spacing: 3) {
-                        Image(systemName: "arrow.up.left.and.arrow.down.right")
-                            .font(.system(size: 9, weight: .bold))
-                            .opacity(0.65)
-                        Text(info.appName.map(SpaceInfo.abbreviateAppName) ?? "FS \(info.number)")
-                            .font(.system(size: 12, weight: .semibold, design: .rounded))
-                            .lineLimit(1)
-                    }
-                    .foregroundStyle(selected ? Color.black.opacity(0.86) : Color.white.opacity(0.86))
-                    .padding(.horizontal, 5)
+                    Text(info.appName.map(SpaceInfo.abbreviateAppName) ?? "⤢\(info.number)")
+                        .font(.system(size: 9.5, weight: .semibold, design: .rounded))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.75)
+                        .foregroundStyle(selected ? Color.black.opacity(0.85) : Color.white.opacity(0.82))
+                        .padding(.horizontal, 4)
                 } else {
                     Text("\(info.number)")
-                        .font(.system(size: 21, weight: .semibold, design: .rounded))
-                        .foregroundStyle(selected ? Color.black.opacity(0.86) : Color.white.opacity(0.88))
+                        .font(.system(size: 13, weight: .semibold, design: .rounded))
+                        .foregroundStyle(selected ? Color.black.opacity(0.85) : Color.white.opacity(0.82))
                 }
             }
         }
-        .frame(width: 84, height: 56)
+        .frame(width: 52, height: 34)
     }
 }
 
