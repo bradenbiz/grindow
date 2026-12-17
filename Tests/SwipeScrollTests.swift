@@ -61,6 +61,59 @@ final class SwipeScrollTests: XCTestCase {
         XCTAssertFalse(pipeline.shouldSuppressScroll(wheel(), at: 1.30))
     }
 
+    func testMayBeginDoesNotReleaseSwipeMomentum() {
+        // macOS 27 sent a zero-point mayBegin between momentum samples
+        // during a rapid Space reversal, without a new direct scroll.
+        for hintBeforeMomentum in [false, true] {
+            pipeline.reset()
+            fingers(3, 1, new: 3)
+            fingers(3, 1.03, y: 0.63)
+            fingers(0, 1.06, lift: true)
+            XCTAssertFalse(pipeline.shouldSuppressScroll(wheel(.ended, delta: 0), at: 1.061))
+            if hintBeforeMomentum {
+                XCTAssertFalse(pipeline.shouldSuppressScroll(wheel(.mayBegin, delta: 0), at: 1.062))
+            }
+            XCTAssertTrue(pipeline.shouldSuppressScroll(wheel(nil, momentum: 1, delta: 30), at: 1.067))
+            XCTAssertTrue(pipeline.shouldSuppressScroll(wheel(nil, momentum: 2, delta: 34), at: 1.072))
+            if !hintBeforeMomentum {
+                XCTAssertFalse(pipeline.shouldSuppressScroll(wheel(.mayBegin, delta: 0), at: 1.086))
+            }
+            XCTAssertTrue(pipeline.shouldSuppressScroll(wheel(nil, momentum: 2, delta: 37), at: 1.151))
+            XCTAssertTrue(pipeline.shouldSuppressScroll(wheel(nil, momentum: 2, delta: 22), at: 1.273))
+            XCTAssertFalse(pipeline.shouldSuppressScroll(wheel(nil, momentum: 3, delta: 0), at: 1.274))
+            XCTAssertFalse(pipeline.watchesScroll(at: 1.275))
+        }
+    }
+
+    func testNewContactsDoNotPassOldMomentumBeforeDirectScrolling() {
+        fingers(3, 1, new: 3)
+        fingers(3, 1.03, y: 0.63)
+        fingers(0, 1.06, lift: true)
+        fingers(1, 1.065, new: 1)
+        XCTAssertTrue(pipeline.shouldSuppressScroll(wheel(nil, momentum: 1), at: 1.067))
+        fingers(2, 1.07, new: 1)
+        XCTAssertTrue(pipeline.shouldSuppressScroll(wheel(nil, momentum: 2), at: 1.072))
+        XCTAssertFalse(pipeline.shouldSuppressScroll(wheel(.began), at: 1.081))
+        XCTAssertFalse(pipeline.shouldSuppressScroll(wheel(nil, momentum: 1), at: 1.1))
+    }
+
+    func testFreshMovementCanStartWithoutBeganAndHintsCannotExtendTheTail() {
+        fingers(3, 1, new: 3)
+        fingers(3, 1.03, y: 0.63)
+        fingers(0, 1.06, lift: true)
+        fingers(2, 1.07, new: 2)
+        XCTAssertFalse(pipeline.shouldSuppressScroll(wheel(.changed), at: 1.08))
+        XCTAssertFalse(pipeline.watchesScroll(at: 1.09))
+
+        fingers(3, 2, new: 3)
+        fingers(3, 2.03, y: 0.63)
+        fingers(0, 2.06, lift: true)
+        fingers(1, 2.17, new: 1)
+        XCTAssertFalse(pipeline.shouldSuppressScroll(wheel(.mayBegin, delta: 0), at: 2.18))
+        XCTAssertTrue(pipeline.watchesScroll(at: 2.19))
+        XCTAssertFalse(pipeline.watchesScroll(at: 2.22))
+    }
+
     func testNewTwoFingerScrollImmediatelyAfterLiftWinsInEitherEventOrder() {
         for touchFirst in [true, false] {
             pipeline.reset()
