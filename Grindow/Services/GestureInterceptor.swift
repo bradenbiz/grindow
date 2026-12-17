@@ -112,6 +112,8 @@ class GestureInterceptor: NSObject, ObservableObject {
     /// Flushes a missed `.ended` lift if `TouchFilter` held a short/empty frame and silence follows.
     private var liftFlushTask: Task<Void, Never>?
     private var suppressDiscreteForGesture = false
+    /// Prevents starting an interactive drag after a discrete `.swipe` already fired for this gesture.
+    private var discreteDispatchedForGesture = false
     private var motionStartCenter: (x: Float, y: Float)?
     private var motionDetectedForGesture = false
     private var lastPreviewTargetID: UInt64?
@@ -170,6 +172,7 @@ class GestureInterceptor: NSObject, ObservableObject {
         executeOverlayActions(overlayDrag.abort())
         endMotionIfActive()
         suppressDiscreteForGesture = false
+        discreteDispatchedForGesture = false
         pipeline.reset()
         updateScrollTap()
         touchIDs.reset()
@@ -586,6 +589,7 @@ class GestureInterceptor: NSObject, ObservableObject {
                 executeOverlayActions(overlayActions)
                 endMotionIfActive(notify: liftActions.isEmpty && overlayActions.isEmpty)
                 suppressDiscreteForGesture = false
+                discreteDispatchedForGesture = false
             }
 
             if pipeline.hasExtraFingers || pipeline.isPointerSuppressed || pointerDown {
@@ -600,7 +604,7 @@ class GestureInterceptor: NSObject, ObservableObject {
                 let overlayActions: [InteractiveOverlayDrag.Action]
                 if !report.liftedContacts.isEmpty {
                     let invert = AppSettings.shared.invertSwipes
-                    if !overlayDrag.isActive {
+                    if !overlayDrag.isActive && !discreteDispatchedForGesture {
                         liftActions = interactiveDrag.update(
                             contacts: [],
                             liftedContacts: report.liftedContacts,
@@ -639,6 +643,7 @@ class GestureInterceptor: NSObject, ObservableObject {
                 executeOverlayActions(overlayActions)
                 endMotionIfActive(notify: liftActions.isEmpty && overlayActions.isEmpty)
                 suppressDiscreteForGesture = false
+                discreteDispatchedForGesture = false
             } else {
                 // Trigger immediate HUD popup as soon as 3 fingers begin moving in any direction.
                 if accepted.touches.count == ThreeFingerSwipeRecognizer.fingerCount {
@@ -668,7 +673,7 @@ class GestureInterceptor: NSObject, ObservableObject {
                     closeHorizontalGlide(cancelled: false)
                 }
 
-                if !overlayDrag.isActive {
+                if !overlayDrag.isActive && !discreteDispatchedForGesture {
                     let prevPlan = interactiveDrag.activePlan
                     let actions = interactiveDrag.update(
                         contacts: accepted.touches,
@@ -696,7 +701,7 @@ class GestureInterceptor: NSObject, ObservableObject {
                     executeInteractiveActions(actions, plan: interactiveDrag.activePlan ?? prevPlan ?? interactiveDrag.lastActivePlan)
                 }
 
-                if !handledByHorizontal {
+                if !handledByHorizontal && !discreteDispatchedForGesture {
                     let overlayActions = overlayDrag.update(
                         contacts: accepted.touches,
                         liftedContacts: report.liftedContacts,
@@ -738,6 +743,7 @@ class GestureInterceptor: NSObject, ObservableObject {
             executeOverlayActions(overlayActions)
             endMotionIfActive(notify: liftActions.isEmpty && overlayActions.isEmpty)
             suppressDiscreteForGesture = false
+            discreteDispatchedForGesture = false
             touchIDs.reset()
         }
 
@@ -787,6 +793,9 @@ class GestureInterceptor: NSObject, ObservableObject {
         for output in outputs {
             if deliveredBeganSync, case .began = output { continue }
             if suppressDiscrete, case .swipe = output { continue }
+            if case .swipe = output {
+                discreteDispatchedForGesture = true
+            }
             DispatchQueue.main.async { self.deliver(output) }
         }
     }

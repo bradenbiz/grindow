@@ -485,25 +485,25 @@ final class SpaceTransitionAnimator {
             pending.onComplete(false)
             return
         }
+        // If a committed flick already lifted before capture finished, start cleanly at 0
+        // so it glides smoothly instead of jumping mid-screen; otherwise match the finger's live position.
+        let initialProgressForPresent: Double = (pendingInteractiveFinish?.committed == true) ? 0 : latestInteractiveProgress
         present(
             image: snapshot,
             incomingImage: incomingImage,
             targetLabel: plan.targetSpaceID == nil ? nil : plan.targetLabel,
+            initialProgress: initialProgressForPresent,
             on: frame,
             scale: scale,
             direction: plan.direction,
             opaqueBackdrop: true
         )
         interactiveReady = true
+        renderedInteractiveProgress = initialProgressForPresent
 
         if let pending = pendingInteractiveFinish {
             pendingInteractiveFinish = nil
-            if !pending.committed {
-                updateInteractive(progress: latestInteractiveProgress)
-            }
             runInteractiveFinish(committed: pending.committed, velocity: pending.velocity, speed: pending.speed, onComplete: pending.onComplete)
-        } else {
-            updateInteractive(progress: latestInteractiveProgress)
         }
     }
 
@@ -820,6 +820,7 @@ final class SpaceTransitionAnimator {
         image: CGImage,
         incomingImage: CGImage?,
         targetLabel: String? = nil,
+        initialProgress: Double = 0,
         on frame: NSRect,
         scale: CGFloat,
         direction: SwipeDirection,
@@ -827,7 +828,9 @@ final class SpaceTransitionAnimator {
     ) {
         let window = overlayWindow ?? makeWindow()
         window.backgroundColor = opaqueBackdrop ? NSColor(white: 0.06, alpha: 1.0) : .clear
-        window.setFrame(frame, display: false)
+        if window.frame != frame {
+            window.setFrame(frame, display: false)
+        }
 
         guard let root = containerLayer else { return }
         CATransaction.begin()
@@ -836,13 +839,20 @@ final class SpaceTransitionAnimator {
         root.frame = NSRect(origin: .zero, size: frame.size)
         root.masksToBounds = true
 
-        let layer = SpaceSlide(direction: direction, size: frame.size).makeStrip(
+        let slide = SpaceSlide(direction: direction, size: frame.size)
+        let layer = slide.makeStrip(
             source: image, preview: incomingImage, targetLabel: targetLabel, scale: scale
         )
+        if initialProgress != 0 {
+            layer.transform = slide.translation(initialProgress)
+        }
         root.addSublayer(layer)
         stripLayer = layer
 
         CATransaction.commit()
+        // Flush the new CALayer tree before ordering front so macOS never paints a
+        // 1-frame empty dark backdrop before the snapshot texture appears.
+        CATransaction.flush()
 
         activeDirection = direction
         isAnimatingOut = false
