@@ -326,7 +326,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         gestureInterceptor.onQueryInteractiveHorizontal = { [weak self] direction in
-            self?.interactiveHorizontalPlan(for: direction)
+            self?.interactiveHorizontalPlan(for: direction) ?? .unavailable
         }
 
         gestureInterceptor.onInteractiveHorizontalPreview = { [weak self] previewSpaceID in
@@ -344,7 +344,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
 
         gestureInterceptor.onQueryInteractiveOverlay = { [weak self] direction in
-            self?.interactiveOverlayPlan(for: direction)
+            self?.interactiveOverlayPlan(for: direction) ?? .unavailable
         }
 
         gestureInterceptor.onInteractiveOverlayBegan = { [weak self] plan, initialProgress in

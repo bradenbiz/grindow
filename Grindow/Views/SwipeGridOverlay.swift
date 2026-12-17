@@ -226,17 +226,20 @@ struct SwipeGridOverlayView: View {
         let selected = id != 0 && id == presentation.selectedID
         let customName = info.flatMap { AppSettings.shared.customName(forSpaceID: $0.id) }
 
+        let fillColor: Color = selected
+            ? Color.white.opacity(0.84)
+            : (info == nil ? Color.white.opacity(0.03) : Color.white.opacity(0.11))
+        let borderColor: Color = selected
+            ? Color.white.opacity(0.9)
+            : (info == nil ? Color.white.opacity(0.05) : Color.white.opacity(0.10))
+        let borderWidth: CGFloat = selected ? 1 : 0.75
+
         return ZStack {
             RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .fill(selected
-                      ? Color.white.opacity(0.84)
-                      : (info == nil ? Color.white.opacity(0.03) : Color.white.opacity(0.11)))
+                .fill(fillColor)
                 .overlay(
                     RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .strokeBorder(
-                            selected ? Color.white.opacity(0.9) : (info == nil ? Color.white.opacity(0.05) : Color.white.opacity(0.10)),
-                            lineWidth: selected ? 1 : 0.75
-                        )
+                        .strokeBorder(borderColor, lineWidth: borderWidth)
                 )
 
             if let info {
