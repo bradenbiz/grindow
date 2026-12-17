@@ -96,4 +96,14 @@ final class SwipeRecognizerTests: XCTestCase {
         XCTAssertFalse(recognizer.isTracking)
         XCTAssertEqual(recognizer.process(moved(rest, dy: 0.2)), .began)
     }
+
+    func testAspectRatioScalesHorizontalDiscreteSwipe() {
+        var square = ThreeFingerSwipeRecognizer()
+        _ = square.process(rest, xAspectRatio: 1.0)
+        XCTAssertNil(square.process(moved(rest, dx: 0.055), xAspectRatio: 1.0))
+
+        var wide = ThreeFingerSwipeRecognizer()
+        _ = wide.process(rest, xAspectRatio: 1.6)
+        XCTAssertEqual(wide.process(moved(rest, dx: 0.055), xAspectRatio: 1.6), .swipe(.right))
+    }
 }

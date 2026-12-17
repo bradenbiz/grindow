@@ -20,9 +20,13 @@ class SpaceManager: ObservableObject {
     var onChange: (() -> Void)?
     /// Called with the display UUID when macOS switches Spaces outside of a Grindow switch.
     var onExternalSpaceChange: ((String) -> Void)?
+    /// Lightweight wake-up signal fired immediately on every `activeSpaceDidChangeNotification`.
+    var onActiveSpaceDidChangeSignal: (() -> Void)?
 
     private var observers: [NSObjectProtocol] = []
     private var pendingRefreshTask: Task<Void, Never>?
+    private var cachedMainDisplayUUID: String?
+    private var exposeCache: (active: Bool, at: TimeInterval)?
     /// Tracks an in-flight Grindow switch so its own activeSpaceDidChange notification
     /// is not misclassified as an external macOS Space change.
     private var activeSwitchDisplayID: String?
@@ -33,8 +37,8 @@ class SpaceManager: ObservableObject {
     /// Binds the empty-desktop yank guard strictly to an actual Grindow transition.
     private var pendingYankGuard: (displayID: String, targetSpaceID: UInt64, expiresAt: Date)?
     /// Per-display expected destination Space while a just-committed interactive drag
-    /// is finishing its ~200–500ms animation (before macOS fires activeSpaceDidChange).
-    private var pendingInteractiveTargets: [String: (spaceID: UInt64, expiresAt: Date)] = [:]
+    /// is finishing its animation (before macOS fires activeSpaceDidChange).
+    private var pendingInteractiveTargets: [String: (originSpaceID: UInt64, spaceID: UInt64, expiresAt: Date)] = [:]
     /// Per-display last observed active Space IDs for multi-monitor external change detection.
     private var lastObservedSpaceByDisplay: [String: UInt64] = [:]
 
@@ -113,6 +117,8 @@ class SpaceManager: ObservableObject {
             forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
         ) { [weak self] _ in
             MainActor.assumeIsolated {
+                self?.cachedMainDisplayUUID = nil
+                self?.exposeCache = nil
                 self?.cancelSwitching()
                 self?.refreshSpaces()
                 self?.onChange?()
@@ -127,6 +133,7 @@ class SpaceManager: ObservableObject {
     private func handleActiveSpaceDidChange() {
         let previousByDisplay = lastObservedSpaceByDisplay
         refreshSpaces()
+        onActiveSpaceDidChangeSignal?()
         let currentByDisplay = Dictionary(uniqueKeysWithValues: displays.map { ($0.id, $0.currentSpaceID) })
         lastObservedSpaceByDisplay = currentByDisplay
 
@@ -144,7 +151,25 @@ class SpaceManager: ObservableObject {
                 interactiveManagedDisplays.insert(displayID)
                 pendingInteractiveTargets.removeValue(forKey: displayID)
             } else if !overlayActive && !isSwitching && previous != 0 && current != previous {
-                pendingInteractiveTargets.removeValue(forKey: displayID)
+                // During rapid chained horizontal swipes (A -> B -> C), macOS can emit
+                // the notification for B while C is already in flight. Treat any Space
+                // strictly between origin and target as part of our own chained route.
+                let isIntermediate: Bool = {
+                    guard let display = displays.first(where: { $0.id == displayID }),
+                          let originIdx = display.spaces.firstIndex(where: { $0.id == pending.originSpaceID }),
+                          let targetIdx = display.spaces.firstIndex(where: { $0.id == pending.spaceID }),
+                          let currentIdx = display.spaces.firstIndex(where: { $0.id == current }) else {
+                        return false
+                    }
+                    let lo = min(originIdx, targetIdx)
+                    let hi = max(originIdx, targetIdx)
+                    return (lo...hi).contains(currentIdx)
+                }()
+                if isIntermediate {
+                    interactiveManagedDisplays.insert(displayID)
+                } else {
+                    pendingInteractiveTargets.removeValue(forKey: displayID)
+                }
             }
         }
 
@@ -279,15 +304,65 @@ class SpaceManager: ObservableObject {
         return (screen, number)
     }
 
+    /// Coalesced Exposé / Mission Control check to avoid scanning the full
+    /// WindowServer window list multiple times within a single swipe frame.
+    func isExposeActiveCached(maxAge: TimeInterval = 0.075) -> Bool {
+        let now = ProcessInfo.processInfo.systemUptime
+        if let cached = exposeCache, now >= cached.at, (now - cached.at) <= maxAge {
+            return cached.active
+        }
+        let active = strafe_is_expose_active()
+        exposeCache = (active, now)
+        return active
+    }
+
+    private func mainDisplayUUID() -> String {
+        if let cached = cachedMainDisplayUUID, !cached.isEmpty {
+            return cached
+        }
+        let resolved = uuid(for: CGMainDisplayID()) ?? ""
+        cachedMainDisplayUUID = resolved
+        return resolved
+    }
+
+    /// Lightweight CGS query for a single display's live current Space and ordered Space IDs.
+    /// Avoids enumerating `NSScreen.screens` or parsing labels/app names inside the fast 3ms poll loop.
+    private func fastSpaceState(forDisplay displayID: String) -> (currentSpaceID: UInt64, spaceIDs: [UInt64])? {
+        guard strafe_cgs_available(),
+              let roster = CGSCopyManagedDisplaySpaces(CGSMainConnectionID(), nil) as? [[String: Any]] else {
+            return nil
+        }
+        let mainID = mainDisplayUUID()
+        for display in roster {
+            guard let rawID = display["Display Identifier"] as? String else { continue }
+            let resolvedID = rawID == "Main" ? mainID : rawID
+            guard resolvedID == displayID else { continue }
+            let currentDict = display["Current Space"] as? [String: Any]
+            let currentID = (currentDict?["ManagedSpaceID"] as? NSNumber ?? currentDict?["id64"] as? NSNumber)?.uint64Value ?? 0
+            let entries = display["Spaces"] as? [[String: Any]] ?? []
+            var ids: [UInt64] = []
+            ids.reserveCapacity(entries.count)
+            for entry in entries {
+                guard let rawType = entry["type"] as? Int, rawType == 0 || rawType == 4,
+                      let sid = (entry["ManagedSpaceID"] as? NSNumber ?? entry["id64"] as? NSNumber)?.uint64Value else {
+                    continue
+                }
+                ids.append(sid)
+            }
+            return (currentID, ids)
+        }
+        return nil
+    }
+
     func isLiveCurrentSpace(_ spaceID: UInt64, onDisplay displayID: String) -> Bool {
-        readDisplays().first(where: { $0.id == displayID })?.currentSpaceID == spaceID
+        fastSpaceState(forDisplay: displayID)?.currentSpaceID == spaceID
     }
 
     /// Computes the live signed strip delta from `displayID`'s current Space to `targetSpaceID`.
     func liveStripDelta(onDisplay displayID: String, to targetSpaceID: UInt64) -> Int? {
-        guard let display = readDisplays().first(where: { $0.id == displayID }),
-              let currentIdx = display.spaces.firstIndex(where: { $0.id == display.currentSpaceID }),
-              let targetIdx = display.spaces.firstIndex(where: { $0.id == targetSpaceID }) else {
+        guard let state = fastSpaceState(forDisplay: displayID),
+              let currentIdx = state.spaceIDs.firstIndex(of: state.currentSpaceID),
+              let targetIdx = state.spaceIDs.firstIndex(of: targetSpaceID) else {
             return nil
         }
         return targetIdx - currentIdx
@@ -308,7 +383,9 @@ class SpaceManager: ObservableObject {
     /// Space for `displayID` so rapid back-to-back swipes never reuse the previous Space's plan.
     func recordInteractiveCommit(displayID: String, targetSpaceID: UInt64) {
         let now = Date()
-        pendingInteractiveTargets[displayID] = (spaceID: targetSpaceID, expiresAt: now.addingTimeInterval(1.2))
+        let liveOrigin = displays.first(where: { $0.id == displayID })?.currentSpaceID ?? 0
+        let originID = pendingInteractiveTargets[displayID]?.originSpaceID ?? liveOrigin
+        pendingInteractiveTargets[displayID] = (originSpaceID: originID, spaceID: targetSpaceID, expiresAt: now.addingTimeInterval(1.2))
         pendingYankGuard = (displayID: displayID, targetSpaceID: targetSpaceID, expiresAt: now.addingTimeInterval(1.5))
     }
 
@@ -533,7 +610,7 @@ class SpaceManager: ObservableObject {
             return
         }
         let sign: Double = right ? 1 : -1
-        let rampSteps = 8
+        let rampSteps = speed == .smooth ? 6 : 4
         let targetProgress = 0.58
         guard strafe_post_dock_swipe_phase(1, 0, 0, point) else { throw SpaceSwitchCoordinator.Failure.postFailed }
         do {
@@ -547,8 +624,8 @@ class SpaceManager: ObservableObject {
                 }
                 try await Task.sleep(nanoseconds: speed.rampNanoseconds / UInt64(rampSteps))
             }
-            // Gentle exit velocity past 0.50 lets WindowServer glide smoothly instead of snapping.
-            guard strafe_post_dock_swipe_phase(4, sign * targetProgress, sign * 6.0, point) else {
+            // Crisp exit velocity past 0.55 lets WindowServer glide smoothly and quickly without snapping.
+            guard strafe_post_dock_swipe_phase(4, sign * targetProgress, sign * 20.0, point) else {
                 throw SpaceSwitchCoordinator.Failure.postFailed
             }
         } catch {

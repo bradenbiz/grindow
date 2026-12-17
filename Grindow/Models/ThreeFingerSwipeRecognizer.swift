@@ -35,8 +35,10 @@ struct ThreeFingerSwipeRecognizer {
     private var currentPositions: [Int32: (x: Float, y: Float)] = [:]
     private var activeFingerIds: Set<Int32> = []
 
-    /// Feed one frame of in-contact fingers.
-    mutating func process(_ contacts: [TouchPoint]) -> Event? {
+    /// Feed one frame of in-contact fingers. `xAspectRatio` (`width / height`, e.g. ~1.55
+    /// on a MacBook trackpad) scales horizontal deltas so physical finger travel matches
+    /// vertical travel equally on both axes.
+    mutating func process(_ contacts: [TouchPoint], xAspectRatio: Float = 1.0) -> Event? {
         if contacts.isEmpty {
             gestureHadExtraFingers = false
         } else if contacts.count > Self.fingerCount {
@@ -61,7 +63,7 @@ struct ThreeFingerSwipeRecognizer {
             currentPositions[contact.id] = (contact.x, contact.y)
         }
 
-        guard !swipeEmittedForCurrentGesture, let direction = detectedDirection() else { return nil }
+        guard !swipeEmittedForCurrentGesture, let direction = detectedDirection(xAspectRatio: xAspectRatio) else { return nil }
         swipeEmittedForCurrentGesture = true
         return .swipe(direction)
     }
@@ -91,7 +93,7 @@ struct ThreeFingerSwipeRecognizer {
         }
     }
 
-    private func detectedDirection() -> SwipeDirection? {
+    private func detectedDirection(xAspectRatio: Float) -> SwipeDirection? {
         var sumDX: Float = 0
         var sumDY: Float = 0
         var count: Float = 0
@@ -103,9 +105,9 @@ struct ThreeFingerSwipeRecognizer {
         }
         guard count > 0 else { return nil }
 
-        let avgDX = sumDX / count
+        let isoDX = (sumDX / count) * max(1.0, xAspectRatio)
         let avgDY = sumDY / count
-        let absDX = abs(avgDX)
+        let absDX = abs(isoDX)
         let absDY = abs(avgDY)
 
         // Pick the dominant axis. If neither axis has enough travel, or neither
@@ -115,8 +117,8 @@ struct ThreeFingerSwipeRecognizer {
             return avgDY > 0 ? .up : .down
         }
         if absDX >= minAxialDelta && absDX >= absDY * minAxialDominance {
-            // Fingers moving right → avgDX > 0 → swipe right.
-            return avgDX > 0 ? .right : .left
+            // Fingers moving right → isoDX > 0 → swipe right.
+            return isoDX > 0 ? .right : .left
         }
         return nil
     }

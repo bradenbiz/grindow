@@ -69,9 +69,9 @@ class GestureInterceptor: NSObject, ObservableObject {
     /// Called when a three-finger swipe is recognized (after inversion), together with
     /// whether macOS's native Dock swipe for this gesture already passed through.
     var onSwipe: ((SwipeDirection, Bool) -> Void)?
-    /// Queried once horizontal 3-finger motion locks; returning a plan starts live
+    /// Queried once horizontal 3-finger motion locks; returning `.ready(plan)` starts live
     /// 1:1 horizontal finger-following via WindowServer's native Dock-swipe stream.
-    var onQueryInteractiveHorizontal: ((SwipeDirection) -> InteractiveHorizontalPlan?)?
+    var onQueryInteractiveHorizontal: ((SwipeDirection) -> DragPlanQuery<InteractiveHorizontalPlan>)?
     #if DEBUG
     var onDebugSelectDisplay: ((String) -> Void)?
     #endif
@@ -85,10 +85,10 @@ class GestureInterceptor: NSObject, ObservableObject {
     var isHorizontalGlideActive: Bool { horizontalGlideTask != nil }
     var isTrackingSwipe: Bool { pipeline.isTouching || isHorizontalGlideActive }
     /// Queried for 1:1 ScreenCaptureKit-backed vertical, non-adjacent, or edge drags.
-    var onQueryInteractiveOverlay: ((SwipeDirection) -> InteractiveOverlayPlan?)?
+    var onQueryInteractiveOverlay: ((SwipeDirection) -> DragPlanQuery<InteractiveOverlayPlan>)?
     var onInteractiveOverlayBegan: ((InteractiveOverlayPlan, Double) -> Void)?
     var onInteractiveOverlayChanged: ((Double) -> Void)?
-    var onInteractiveOverlayFinished: ((InteractiveOverlayPlan, Double, Bool) -> Void)?
+    var onInteractiveOverlayFinished: ((InteractiveOverlayPlan, Double, Double, Bool) -> Void)?
 
     // MARK: - State (main thread only; both taps run on the main run loop)
 
@@ -109,6 +109,8 @@ class GestureInterceptor: NSObject, ObservableObject {
     private var horizontalGlideTask: Task<Void, Never>?
     private var horizontalGlideID: UInt64 = 0
     private var pendingGlide: (point: CGPoint, target: Double, outcome: InteractiveHorizontalOutcome)?
+    /// Flushes a missed `.ended` lift if `TouchFilter` held a short/empty frame and silence follows.
+    private var liftFlushTask: Task<Void, Never>?
     private var suppressDiscreteForGesture = false
     private var motionStartCenter: (x: Float, y: Float)?
     private var motionDetectedForGesture = false
@@ -159,6 +161,8 @@ class GestureInterceptor: NSObject, ObservableObject {
     }
 
     private func resetState() {
+        liftFlushTask?.cancel()
+        liftFlushTask = nil
         closeHorizontalGlide(cancelled: true)
         let prevPlan = interactiveDrag.activePlan
         let abortActions = interactiveDrag.abort()
@@ -387,6 +391,7 @@ class GestureInterceptor: NSObject, ObservableObject {
             object: nil,
             queue: .main
         ) { [weak self] _ in
+            NativeTrackpadGestures.invalidateStatusCache()
             self?.resetState()
             self?.reconcileTaps()
         }
@@ -448,18 +453,37 @@ class GestureInterceptor: NSObject, ObservableObject {
         }
 
         var touchingRaw: [(identity: TouchIdentityKey, x: Float, y: Float)] = []
+        var endedRaw: [(identity: TouchIdentityKey, x: Float, y: Float)] = []
         var beganCount = 0
         var lifted = false
         var restingCount = 0
+        var aspectRatio: Double = 1.0
         let timestamp = ProcessInfo.processInfo.systemUptime
 
         autoreleasepool {
             guard let event = NSEvent(cgEvent: cgEvent) else { return }
             for touch in event.allTouches() {
                 guard touch.type == .indirect else { continue }
+                if aspectRatio == 1.0 {
+                    var devSize = NSSize.zero
+                    if grindow_touch_device_size(touch, &devSize), devSize.width > 10, devSize.height > 10 {
+                        aspectRatio = min(2.0, max(1.0, Double(devSize.width / devSize.height)))
+                    }
+                }
                 switch TouchReport.classify(phase: touch.phase) {
                 case .lifted:
                     lifted = true
+                    // Capture final positions of cleanly ended (not cancelled) non-resting touches
+                    // so fast flicks and staggered lifts preserve the final movement frame.
+                    if !touch.isResting && !touch.phase.isDisjoint(with: .ended) && touch.phase.isDisjoint(with: .cancelled) {
+                        var point = NSPoint.zero
+                        if grindow_touch_normalized_position(touch, &point),
+                           point.x.isFinite, point.y.isFinite,
+                           point.x >= -0.1, point.x <= 1.1,
+                           point.y >= -0.1, point.y <= 1.1 {
+                            endedRaw.append((TouchIdentityKey(touch.identity), Float(point.x), Float(point.y)))
+                        }
+                    }
                 case .touching(let began):
                     if touch.isResting {
                         restingCount += 1
@@ -475,6 +499,12 @@ class GestureInterceptor: NSObject, ObservableObject {
             }
         }
 
+        // Look up already-tracked IDs for ended touches BEFORE pruning `touchIDs` on lift.
+        let liftedContacts: [TouchPoint] = endedRaw.compactMap { raw in
+            guard let id = touchIDs.existingID(for: raw.identity) else { return nil }
+            return TouchPoint(id: id, x: raw.x, y: raw.y)
+        }
+
         // Never prune active finger IDs on non-lift frames: macOS emits transient
         // empty/partial allTouches() reports mid-swipe, and wiping IDs before
         // TouchFilter skips them would assign fresh IDs and reset tracking on the next frame.
@@ -488,8 +518,38 @@ class GestureInterceptor: NSObject, ObservableObject {
         }
 
         let pointerDown = isPointerButtonDown()
-        let report = TouchReport(touching: contacts, beganCount: beganCount, lifted: lifted)
+        let report = TouchReport(
+            touching: contacts,
+            beganCount: beganCount,
+            lifted: lifted,
+            liftedContacts: liftedContacts,
+            aspectRatio: aspectRatio
+        )
         processTouchReport(report, at: timestamp, pointerDown: pointerDown, restingCount: restingCount)
+    }
+
+    private func scheduleLiftFlushIfNeeded() {
+        guard liftFlushTask == nil,
+              pipeline.isHoldingShortReport,
+              (interactiveDrag.isActive || overlayDrag.isActive) else {
+            return
+        }
+        let holdNs = UInt64((pipeline.touchFilter.partialHoldSeconds + 0.005) * 1_000_000_000)
+        liftFlushTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: holdNs)
+            guard !Task.isCancelled, let self else { return }
+            self.liftFlushTask = nil
+            guard self.pipeline.isHoldingShortReport,
+                  (self.interactiveDrag.isActive || self.overlayDrag.isActive) else {
+                return
+            }
+            let now = ProcessInfo.processInfo.systemUptime
+            self.processTouchReport(
+                TouchReport(touching: [], beganCount: 0, lifted: true),
+                at: now,
+                pointerDown: self.isPointerButtonDown()
+            )
+        }
     }
 
     private func processTouchReport(_ report: TouchReport, at timestamp: TimeInterval, pointerDown: Bool, restingCount: Int = 0) {
@@ -498,15 +558,33 @@ class GestureInterceptor: NSObject, ObservableObject {
         let lifted = report.lifted
         let outputs = pipeline.process(report, at: timestamp, pointerButtonDown: pointerDown)
 
+        // Handle `.began` synchronously BEFORE drag queries so any finishing horizontal
+        // glide closes cleanly and speculative snapshot prefetch starts at t = 0ms.
+        var deliveredBeganSync = false
+        for output in outputs {
+            if case .began = output {
+                closeHorizontalGlide(cancelled: false)
+                onGestureBegan?()
+                deliveredBeganSync = true
+            }
+        }
+
         // Drive 1:1 interactive finger-following (native horizontal + ScreenCaptureKit
         // vertical/jump/edge) and instant HUD reveal from accepted frames only.
         if let accepted = pipeline.lastAccepted {
+            liftFlushTask?.cancel()
+            liftFlushTask = nil
+
             if accepted.restart {
+                // Fresh fingers landed after a missed lift: finish (commit if qualified)
+                // instead of forcibly aborting & bouncing back the previous swipe!
+                closeHorizontalGlide(cancelled: false)
                 let prevPlan = interactiveDrag.activePlan
-                let abortActions = interactiveDrag.abort()
-                executeInteractiveActions(abortActions, plan: prevPlan)
-                executeOverlayActions(overlayDrag.abort())
-                endMotionIfActive()
+                let liftActions = interactiveDrag.finishOnLift(at: timestamp)
+                let overlayActions = overlayDrag.finishOnLift(at: timestamp)
+                executeInteractiveActions(liftActions, plan: prevPlan)
+                executeOverlayActions(overlayActions)
+                endMotionIfActive(notify: liftActions.isEmpty && overlayActions.isEmpty)
                 suppressDiscreteForGesture = false
             }
 
@@ -518,9 +596,46 @@ class GestureInterceptor: NSObject, ObservableObject {
                 endMotionIfActive()
             } else if accepted.touches.isEmpty {
                 let prevPlan = interactiveDrag.activePlan
-                let liftActions = interactiveDrag.finishOnLift()
-                let overlayActions = overlayDrag.finishOnLift()
-                executeInteractiveActions(liftActions, plan: prevPlan)
+                let liftActions: [InteractiveHorizontalDrag.Action]
+                let overlayActions: [InteractiveOverlayDrag.Action]
+                if !report.liftedContacts.isEmpty {
+                    let invert = AppSettings.shared.invertSwipes
+                    if !overlayDrag.isActive {
+                        liftActions = interactiveDrag.update(
+                            contacts: [],
+                            liftedContacts: report.liftedContacts,
+                            at: timestamp,
+                            invertSwipes: invert,
+                            aspectRatio: report.aspectRatio
+                        ) { [weak self] direction in
+                            guard let self, !self.pipeline.dockOwns(direction) else { return .unavailable }
+                            return self.onQueryInteractiveHorizontal?(direction) ?? .unavailable
+                        }
+                    } else {
+                        liftActions = interactiveDrag.finishOnLift(at: timestamp)
+                    }
+                    if !interactiveDrag.isActive && liftActions.isEmpty {
+                        overlayActions = overlayDrag.update(
+                            contacts: [],
+                            liftedContacts: report.liftedContacts,
+                            at: timestamp,
+                            invertSwipes: invert,
+                            aspectRatio: report.aspectRatio
+                        ) { [weak self] direction in
+                            guard let self, !self.pipeline.dockOwns(direction) else { return .unavailable }
+                            return self.onQueryInteractiveOverlay?(direction) ?? .unavailable
+                        }
+                    } else {
+                        overlayActions = overlayDrag.finishOnLift(at: timestamp)
+                    }
+                } else {
+                    liftActions = interactiveDrag.finishOnLift(at: timestamp)
+                    overlayActions = overlayDrag.finishOnLift(at: timestamp)
+                }
+                if !liftActions.isEmpty || !overlayActions.isEmpty {
+                    suppressDiscreteForGesture = true
+                }
+                executeInteractiveActions(liftActions, plan: interactiveDrag.activePlan ?? prevPlan ?? interactiveDrag.lastActivePlan)
                 executeOverlayActions(overlayActions)
                 endMotionIfActive(notify: liftActions.isEmpty && overlayActions.isEmpty)
                 suppressDiscreteForGesture = false
@@ -530,10 +645,12 @@ class GestureInterceptor: NSObject, ObservableObject {
                     let cx = accepted.touches.reduce(Float(0)) { $0 + $1.x } / 3
                     let cy = accepted.touches.reduce(Float(0)) { $0 + $1.y } / 3
                     if let start = motionStartCenter {
+                        let isoDX = abs(Double(cx - start.x)) * max(1.0, report.aspectRatio)
+                        let absDY = abs(Double(cy - start.y))
                         if !motionDetectedForGesture,
-                           (abs(cx - start.x) >= Float(SwipeResponse.lockDelta) || abs(cy - start.y) >= Float(SwipeResponse.lockDelta)) {
+                           (isoDX >= SwipeResponse.lockDelta || absDY >= SwipeResponse.lockDelta) {
                             motionDetectedForGesture = true
-                            DispatchQueue.main.async { self.onSwipeMotionDetected?() }
+                            onSwipeMotionDetected?()
                         }
                     } else {
                         motionStartCenter = (cx, cy)
@@ -541,62 +658,74 @@ class GestureInterceptor: NSObject, ObservableObject {
                 }
 
                 let invert = AppSettings.shared.invertSwipes
+                var handledByHorizontal = interactiveDrag.isActive
 
                 if !overlayDrag.isActive {
                     let prevPlan = interactiveDrag.activePlan
                     let actions = interactiveDrag.update(
                         contacts: accepted.touches,
+                        liftedContacts: report.liftedContacts,
                         at: timestamp,
-                        invertSwipes: invert
+                        invertSwipes: invert,
+                        aspectRatio: report.aspectRatio
                     ) { [weak self] direction in
-                        guard let self, !self.pipeline.dockOwns(direction) else { return nil }
-                        return self.onQueryInteractiveHorizontal?(direction)
+                        guard let self, !self.pipeline.dockOwns(direction) else { return .unavailable }
+                        return self.onQueryInteractiveHorizontal?(direction) ?? .unavailable
                     }
-                    if interactiveDrag.isActive {
+                    if interactiveDrag.isActive || !actions.isEmpty {
+                        handledByHorizontal = true
                         suppressDiscreteForGesture = true
                         if !motionDetectedForGesture {
                             motionDetectedForGesture = true
-                            DispatchQueue.main.async { self.onSwipeMotionDetected?() }
+                            onSwipeMotionDetected?()
                         }
                         let previewID = interactiveDrag.previewTargetSpaceID
                         if previewID != lastPreviewTargetID {
                             lastPreviewTargetID = previewID
-                            DispatchQueue.main.async { self.onInteractiveHorizontalPreview?(previewID) }
+                            onInteractiveHorizontalPreview?(previewID)
                         }
                     }
-                    executeInteractiveActions(actions, plan: interactiveDrag.activePlan ?? prevPlan)
+                    executeInteractiveActions(actions, plan: interactiveDrag.activePlan ?? prevPlan ?? interactiveDrag.lastActivePlan)
                 }
 
-                if !interactiveDrag.isActive {
+                if !handledByHorizontal {
                     let overlayActions = overlayDrag.update(
                         contacts: accepted.touches,
+                        liftedContacts: report.liftedContacts,
                         at: timestamp,
-                        invertSwipes: invert
+                        invertSwipes: invert,
+                        aspectRatio: report.aspectRatio
                     ) { [weak self] direction in
-                        guard let self, !self.pipeline.dockOwns(direction) else { return nil }
-                        return self.onQueryInteractiveOverlay?(direction)
+                        guard let self, !self.pipeline.dockOwns(direction) else { return .unavailable }
+                        return self.onQueryInteractiveOverlay?(direction) ?? .unavailable
                     }
-                    if overlayDrag.isActive {
+                    if overlayDrag.isActive || !overlayActions.isEmpty {
                         suppressDiscreteForGesture = true
                         if !motionDetectedForGesture {
                             motionDetectedForGesture = true
-                            DispatchQueue.main.async { self.onSwipeMotionDetected?() }
+                            onSwipeMotionDetected?()
                         }
                         let previewID = overlayDrag.previewTargetSpaceID
                         if previewID != lastPreviewTargetID {
                             lastPreviewTargetID = previewID
-                            DispatchQueue.main.async { self.onInteractiveHorizontalPreview?(previewID) }
+                            onInteractiveHorizontalPreview?(previewID)
                         }
                     }
                     executeOverlayActions(overlayActions)
                 }
             }
+        } else {
+            // TouchFilter held a transient short/empty report: ensure a missed `.ended`
+            // flushes cleanly after `partialHoldSeconds` instead of hanging mid-drag.
+            scheduleLiftFlushIfNeeded()
         }
 
         if !pipeline.isTouching {
+            liftFlushTask?.cancel()
+            liftFlushTask = nil
             let prevPlan = interactiveDrag.activePlan
-            let liftActions = interactiveDrag.finishOnLift()
-            let overlayActions = overlayDrag.finishOnLift()
+            let liftActions = interactiveDrag.finishOnLift(at: timestamp)
+            let overlayActions = overlayDrag.finishOnLift(at: timestamp)
             executeInteractiveActions(liftActions, plan: prevPlan)
             executeOverlayActions(overlayActions)
             endMotionIfActive(notify: liftActions.isEmpty && overlayActions.isEmpty)
@@ -645,9 +774,10 @@ class GestureInterceptor: NSObject, ObservableObject {
         }
         #endif
 
-        // Callbacks may post a burst of gestures; keep that out of the tap callback.
+        // Discrete `.swipe` fallback may post a burst of gestures; keep that async.
         let suppressDiscrete = suppressDiscreteForGesture
         for output in outputs {
+            if deliveredBeganSync, case .began = output { continue }
             if suppressDiscrete, case .swipe = output { continue }
             DispatchQueue.main.async { self.deliver(output) }
         }
@@ -666,7 +796,7 @@ class GestureInterceptor: NSObject, ObservableObject {
             _ = strafe_post_dock_swipe_phase(strafe_gesture_phase_cancelled(), 0, 0, glide.point)
             return
         }
-        let velocity: Double = glide.target > 0 ? 24 : -24
+        let velocity: Double = glide.target > 0 ? 30 : -30
         _ = strafe_post_dock_swipe_phase(strafe_gesture_phase_ended(), glide.target, velocity, glide.point)
         onInteractiveHorizontalFinished?(glide.outcome)
     }
@@ -677,21 +807,23 @@ class GestureInterceptor: NSObject, ObservableObject {
         for action in actions {
             switch action {
             case .began(let progress):
-                closeHorizontalGlide(cancelled: true)
-                DispatchQueue.main.async { self.onInteractiveHorizontalBegan?() }
+                // Commit-close any previous horizontal glide rather than cancelling it,
+                // and tear down any finishing overlay slide synchronously before posting Began.
+                closeHorizontalGlide(cancelled: false)
+                onInteractiveHorizontalBegan?()
                 _ = strafe_post_dock_swipe_phase(strafe_gesture_phase_began(), progress, 0, point)
             case .changed(let progress):
                 _ = strafe_post_dock_swipe_phase(strafe_gesture_phase_changed(), progress, 0, point)
             case .ended(let progress, let velocity, let outcome):
                 if abs(progress) >= SwipeResponse.glideThreshold {
-                    // Already well past halfway: gentle velocity lets WindowServer glide smoothly to 100%.
+                    // Already well past halfway: crisp velocity lets WindowServer glide cleanly to 100%.
                     _ = strafe_post_dock_swipe_phase(strafe_gesture_phase_ended(), progress, velocity, point)
-                    DispatchQueue.main.async { self.onInteractiveHorizontalFinished?(outcome) }
+                    onInteractiveHorizontalFinished?(outcome)
                 } else {
-                    // Brisk early lift: smoothly glide Changed past 0.72 over ~70ms, then end gently
-                    // so WindowServer glides smoothly without snapping instantaneously or rebounding.
+                    // Brisk early lift: smoothly glide Changed past glideTarget over ~32ms (4x8ms @ 120Hz),
+                    // then end cleanly so WindowServer never rebounds or snaps awkwardly.
                     if let targetID = outcome.targetSpaceID {
-                        DispatchQueue.main.async { self.onInteractiveHorizontalPreview?(targetID) }
+                        onInteractiveHorizontalPreview?(targetID)
                     }
                     let sign: Double = progress >= 0 ? 1 : -1
                     let target = sign * SwipeResponse.glideTarget
@@ -700,7 +832,7 @@ class GestureInterceptor: NSObject, ObservableObject {
                     let myID = horizontalGlideID
                     horizontalGlideTask?.cancel()
                     horizontalGlideTask = Task { @MainActor [weak self] in
-                        let steps = 7
+                        let steps = 4
                         for step in 1...steps {
                             guard let self, !Task.isCancelled, self.horizontalGlideID == myID else {
                                 return
@@ -718,9 +850,12 @@ class GestureInterceptor: NSObject, ObservableObject {
                     }
                 }
             case .cancelled(let progress, let outcome):
-                closeHorizontalGlide(cancelled: true)
+                #if DEBUG
+                let summary = interactiveDrag.lastLiftSummary
+                swipeLog.log("interactive horizontal drag cancelled: progress=\(summary.progress, format: .fixed(precision: 3)) vel=\(summary.velocity, format: .fixed(precision: 2)) pulledBack=\(summary.pulledBack)")
+                #endif
                 _ = strafe_post_dock_swipe_phase(strafe_gesture_phase_cancelled(), progress, 0, point)
-                DispatchQueue.main.async { self.onInteractiveHorizontalFinished?(outcome) }
+                onInteractiveHorizontalFinished?(outcome)
             }
         }
     }
@@ -733,11 +868,17 @@ class GestureInterceptor: NSObject, ObservableObject {
                 if DockSwipeAxis(direction: plan.direction) == .vertical {
                     pipeline.claimVerticalDrag()
                 }
-                DispatchQueue.main.async { self.onInteractiveOverlayBegan?(plan, progress) }
+                onInteractiveOverlayBegan?(plan, progress)
             case .changed(let progress):
-                DispatchQueue.main.async { self.onInteractiveOverlayChanged?(progress) }
-            case .finished(let plan, let progress, let committed):
-                DispatchQueue.main.async { self.onInteractiveOverlayFinished?(plan, progress, committed) }
+                onInteractiveOverlayChanged?(progress)
+            case .finished(let plan, let progress, let velocity, let committed):
+                #if DEBUG
+                if !committed {
+                    let summary = overlayDrag.lastLiftSummary
+                    swipeLog.log("interactive overlay drag (\(String(describing: plan.direction), privacy: .public)) cancelled: progress=\(summary.progress, format: .fixed(precision: 3)) vel=\(summary.velocity, format: .fixed(precision: 2)) pulledBack=\(summary.pulledBack) edge=\(plan.targetSpaceID == nil)")
+                }
+                #endif
+                onInteractiveOverlayFinished?(plan, progress, velocity, committed)
             }
         }
     }
@@ -777,7 +918,7 @@ class GestureInterceptor: NSObject, ObservableObject {
             }
 
             let now = ProcessInfo.processInfo.systemUptime
-            let exposeActive = strafe_is_expose_active()
+            let exposeActive = MainActor.assumeIsolated { SpaceManager.shared.isExposeActiveCached() }
             let shouldSuppress = pipeline.handleDockSwipeBegan(
                 axis: axis,
                 at: now,

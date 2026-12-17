@@ -56,8 +56,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         SpaceTransitionAnimator.shared.onPresented = { [weak self] in
             self?.swipeOverlay.bringToFrontIfVisible()
         }
-        SpaceTransitionAnimator.shared.onCaptureExclusionChanged = { [weak self] excluded in
-            self?.swipeOverlay.setExcludedFromCapture(excluded)
+        spaceManager.onActiveSpaceDidChangeSignal = {
+            SpaceTransitionAnimator.shared.notifyActiveSpaceChanged()
         }
         SpaceTransitionAnimator.shared.warmCaptureCache()
         swipeLog.log("permissions at launch: ax=\(AccessibilityHelper.shared.isAccessibilityGranted) screenRecording=\(SpaceTransitionAnimator.shared.isScreenRecordingGranted) speed=\(self.settings.transitionSpeed.rawValue, privacy: .public)")
@@ -287,6 +287,10 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             self.activeSwipeDisplayID = displayID
             #endif
 
+            // Tear down any finished commit slide or cancel bounce-back right away so
+            // speculative prefetch can start immediately on touch-down.
+            SpaceTransitionAnimator.shared.finishCommitSlideImmediatelyIfNeeded()
+
             // Speculatively prefetch a fresh snapshot of the current Space while fingers are
             // still landing (before motion locks) so 1:1 vertical/jump/edge drags start at ~0ms.
             if self.settings.isEnabled,
@@ -369,8 +373,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             SpaceTransitionAnimator.shared.updateInteractive(progress: progress)
         }
 
-        gestureInterceptor.onInteractiveOverlayFinished = { [weak self] plan, _, committed in
-            self?.handleInteractiveOverlayFinished(plan: plan, committed: committed)
+        gestureInterceptor.onInteractiveOverlayFinished = { [weak self] plan, _, velocity, committed in
+            self?.handleInteractiveOverlayFinished(plan: plan, velocity: velocity, committed: committed)
         }
 
         #if DEBUG
@@ -470,33 +474,38 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Swipe & Grid Navigation
 
     /// Returns the pre-computed live 1:1 horizontal drag plan in O(1) without
-    /// WindowServer IPC or SwiftUI refreshes inside the event tap callback.
-    private func interactiveHorizontalPlan(for direction: SwipeDirection) -> InteractiveHorizontalPlan? {
+    /// WindowServer or cfprefsd IPCs inside the event tap callback.
+    private func interactiveHorizontalPlan(for direction: SwipeDirection) -> DragPlanQuery<InteractiveHorizontalPlan> {
         guard direction == .left || direction == .right,
               settings.isEnabled,
               settings.transitionSpeed != .instant,
-              !spaceManager.isSwitching,
-              !gestureInterceptor.isHorizontalGlideActive,
-              !SpaceTransitionAnimator.shared.isBlockingNewGesture,
-              AccessibilityHelper.shared.isAccessibilityGranted,
-              !strafe_is_expose_active() else {
-            return nil
+              AccessibilityHelper.shared.isGranted else {
+            return .unavailable
         }
 
-        let nativeStatus = NativeTrackpadGestures.currentStatus()
+        let nativeStatus = NativeTrackpadGestures.cachedStatus()
         guard !nativeStatus.threeFingerDrag, !nativeStatus.claimsHorizontalPageSwipe else {
-            return nil
+            return .unavailable
+        }
+
+        if spaceManager.isSwitching || SpaceTransitionAnimator.shared.isBlockingNewGesture {
+            return .busy
         }
 
         let displayID = activeSwipeDisplayID ?? spaceManager.cursorDisplayID() ?? spaceManager.selectedDisplayID
-        guard let plan = cachedHorizontalPlans[displayID] else { return nil }
+        guard let plan = cachedHorizontalPlans[displayID] else { return .unavailable }
         guard (direction == .left && plan.leftTargetSpaceID != nil)
             || (direction == .right && plan.rightTargetSpaceID != nil) else {
-            return nil
+            return .unavailable
         }
+
+        guard !spaceManager.isExposeActiveCached() else {
+            return .unavailable
+        }
+
         // Do this synchronously before the first Dock frame can be posted.
         SpaceTransitionAnimator.shared.discardPrefetch()
-        return plan
+        return .ready(plan)
     }
 
     private func handleInteractiveHorizontalFinished(_ outcome: InteractiveHorizontalOutcome) {
@@ -510,7 +519,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
         spaceManager.selectDisplay(outcome.displayID)
         spaceManager.recordInteractiveCommit(displayID: outcome.displayID, targetSpaceID: targetID)
-        SpaceTransitionAnimator.shared.rememberLanding(displayID: outcome.displayID, spaceID: targetID)
+        SpaceTransitionAnimator.shared.rememberLanding(displayID: outcome.displayID, spaceID: targetID, delayMilliseconds: 380)
         // Rebuild plans IMMEDIATELY using the expected destination Space so a rapid
         // follow-up swipe never reuses the previous Space's horizontal/overlay plan.
         rebuildGrid()
@@ -534,35 +543,37 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func interactiveOverlayPlan(for direction: SwipeDirection) -> InteractiveOverlayPlan? {
+    private func interactiveOverlayPlan(for direction: SwipeDirection) -> DragPlanQuery<InteractiveOverlayPlan> {
         // Decline before the drag suppresses normal discrete navigation.
         guard #available(macOS 14.0, *),
               !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion,
               settings.isEnabled,
               settings.transitionSpeed != .instant,
-              !spaceManager.isSwitching,
-              !gestureInterceptor.isHorizontalGlideActive,
-              !SpaceTransitionAnimator.shared.isBlockingNewGesture,
-              AccessibilityHelper.shared.isAccessibilityGranted,
-              SpaceTransitionAnimator.shared.isScreenRecordingGranted,
-              !strafe_is_expose_active() else {
-            return nil
+              AccessibilityHelper.shared.isGranted,
+              AccessibilityHelper.shared.isScreenRecordingGranted else {
+            return .unavailable
         }
 
-        let nativeStatus = NativeTrackpadGestures.currentStatus()
-        guard !nativeStatus.threeFingerDrag else { return nil }
+        let nativeStatus = NativeTrackpadGestures.cachedStatus()
+        guard !nativeStatus.threeFingerDrag else { return .unavailable }
         if (direction == .left || direction == .right) && nativeStatus.claimsHorizontalPageSwipe {
-            return nil
+            return .unavailable
+        }
+
+        if spaceManager.isSwitching || SpaceTransitionAnimator.shared.isBlockingNewGesture {
+            return .busy
         }
 
         let displayID = activeSwipeDisplayID ?? spaceManager.cursorDisplayID() ?? spaceManager.selectedDisplayID
-        return cachedOverlayPlans[displayID]?[direction]
+        guard let plan = cachedOverlayPlans[displayID]?[direction] else { return .unavailable }
+        guard !spaceManager.isExposeActiveCached() else { return .unavailable }
+        return .ready(plan)
     }
 
-    private func handleInteractiveOverlayFinished(plan: InteractiveOverlayPlan, committed: Bool) {
+    private func handleInteractiveOverlayFinished(plan: InteractiveOverlayPlan, velocity: Double, committed: Bool) {
         activeSwipeDisplayID = nil
         // Immediately advance the HUD highlight and cached plans on commit so there is
-        // zero visual lag during the ~150-200ms slide-out animation and rapid next swipes
+        // zero visual lag during the slide-out animation and rapid next swipes
         // route from the destination Space.
         if committed, let targetID = plan.targetSpaceID {
             horizontalVerifyTask?.cancel()
@@ -577,6 +588,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
         SpaceTransitionAnimator.shared.finishInteractive(
             committed: committed,
+            velocity: velocity,
             speed: settings.transitionSpeed
         ) { [weak self] didCommit in
             guard let self else { return }
@@ -585,13 +597,15 @@ class AppDelegate: NSObject, NSApplicationDelegate {
                 if !SpaceTransitionAnimator.shared.isOverlayActive {
                     self.spaceManager.selectDisplay(plan.displayID)
                     self.syncGridToSystem()
-                    SpaceTransitionAnimator.shared.rememberLanding(displayID: plan.displayID, spaceID: targetID)
+                    // macOS already finished switching underneath during the slide-out,
+                    // so a short 80ms settle capture populates prefetch for the next swipe.
+                    SpaceTransitionAnimator.shared.rememberLanding(displayID: plan.displayID, spaceID: targetID, delayMilliseconds: 80)
                 }
             } else {
                 self.spaceManager.selectDisplay(plan.displayID)
                 self.spaceManager.clearPendingInteractiveTarget(for: plan.displayID)
                 self.syncGridToSystem()
-                if self.settings.showSwipeGrid {
+                if self.settings.showSwipeGrid && !self.gestureInterceptor.isTrackingSwipe {
                     self.swipeOverlay.updateHighlight(spaceID: self.spaceManager.activeSpaceID)
                     self.swipeOverlay.scheduleDismiss()
                 }

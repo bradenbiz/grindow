@@ -9,3 +9,13 @@ BOOL grindow_touch_normalized_position(NSTouch *touch, NSPoint *outPoint) {
         return NO;
     }
 }
+
+BOOL grindow_touch_device_size(NSTouch *touch, NSSize *outSize) {
+    @try {
+        *outSize = touch.deviceSize;
+        return YES;
+    } @catch (NSException *exception) {
+        (void)exception;
+        return NO;
+    }
+}

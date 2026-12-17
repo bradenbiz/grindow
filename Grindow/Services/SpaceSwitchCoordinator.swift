@@ -30,7 +30,7 @@ final class SpaceSwitchCoordinator {
     private let attempts: Int
     private let pollNanoseconds: UInt64
 
-    init(attempts: Int = 50, pollNanoseconds: UInt64 = 20_000_000,
+    init(attempts: Int = 200, pollNanoseconds: UInt64 = 5_000_000,
          snapshot: @escaping (String) -> DisplaySpaces?,
          post: @escaping (Bool, String, Int) async throws -> Void) {
         self.attempts = attempts

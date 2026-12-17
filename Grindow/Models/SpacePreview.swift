@@ -19,11 +19,12 @@ struct SpacePreviewCache {
         self.byteLimit = byteLimit
     }
 
-    /// Allow room for one BGRA image per Space across all monitors. Leave
-    /// some headroom for row alignment. The actual row cost is enforced below.
+    /// Allow room for one BGRA image per Space across all monitors. Cap at 1.25x
+    /// (30% fewer pixels than 1.5x for faster ScreenCaptureKit readback/upload
+    /// while staying crisp during 120Hz slides).
     func captureScale(for size: CGSize, backingScale: CGFloat) -> CGFloat {
         let pixelBudget = Double(byteLimit) * 0.97 / (4 * Double(spaceCount))
-        return min(1.5, backingScale, sqrt(pixelBudget / max(1, size.width * size.height)))
+        return min(1.25, backingScale, sqrt(pixelBudget / max(1, size.width * size.height)))
     }
 
     mutating func preview(on display: String, for space: UInt64) -> CGImage? {

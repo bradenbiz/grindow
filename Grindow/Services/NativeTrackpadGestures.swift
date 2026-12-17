@@ -21,6 +21,8 @@ enum NativeTrackpadGestures {
     private static let legacyBackupKey = "nativeGestureBackups"
     /// Serializes all setup/restore writes so concurrent button taps cannot race.
     private static let workQueue = DispatchQueue(label: "com.grindow.nativeGestures")
+    private static let statusCacheLock = NSLock()
+    private static var statusCache: (status: Status, at: TimeInterval)?
 
     static let managedKeys = [
         "TrackpadThreeFingerHorizSwipeGesture",
@@ -43,6 +45,7 @@ enum NativeTrackpadGestures {
         private init() {}
 
         func refresh() {
+            NativeTrackpadGestures.invalidateStatusCache()
             status = NativeTrackpadGestures.currentStatus()
             hasBackup = NativeTrackpadGestures.hasBackup
         }
@@ -134,19 +137,44 @@ enum NativeTrackpadGestures {
         }
     }
 
-    /// Reads the live macOS trackpad and Dock gesture configuration.
+    /// Reads the live macOS trackpad and Dock gesture configuration and updates the short-lived cache.
     static func currentStatus() -> Status {
         let horiz = maxTrackpadValue(for: "TrackpadThreeFingerHorizSwipeGesture", defaultValue: 2)
         let vert = maxTrackpadValue(for: "TrackpadThreeFingerVertSwipeGesture", defaultValue: 2)
         let drag = maxTrackpadValue(for: "TrackpadThreeFingerDrag", defaultValue: 0) != 0
         let missionControl = dockBool(for: "showMissionControlGestureEnabled", defaultValue: true)
         let appExpose = dockBool(for: "showAppExposeGestureEnabled", defaultValue: false)
-        return Status(
+        let result = Status(
             horizontalMode: horiz,
             verticalMode: vert,
             threeFingerDrag: drag,
             dockVerticalEnabled: missionControl || appExpose
         )
+        let now = ProcessInfo.processInfo.systemUptime
+        statusCacheLock.lock()
+        statusCache = (result, now)
+        statusCacheLock.unlock()
+        return result
+    }
+
+    /// Returns a short-lived cached snapshot to avoid 8 synchronous `cfprefsd` IPCs
+    /// inside the trackpad event tap on every swipe. Still refreshes automatically
+    /// within `maxAge` (1s) so System Settings / `defaults write` changes apply live.
+    static func cachedStatus(maxAge: TimeInterval = 1.0) -> Status {
+        let now = ProcessInfo.processInfo.systemUptime
+        statusCacheLock.lock()
+        let cached = statusCache
+        statusCacheLock.unlock()
+        if let cached, now >= cached.at, (now - cached.at) <= maxAge {
+            return cached.status
+        }
+        return currentStatus()
+    }
+
+    static func invalidateStatusCache() {
+        statusCacheLock.lock()
+        statusCache = nil
+        statusCacheLock.unlock()
     }
 
     /// "Swipe between full-screen apps" (or pages) is set to three fingers.

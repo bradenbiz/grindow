@@ -71,12 +71,15 @@ final class SwipeGridOverlayController {
         let size = CGSize(width: naturalSize.width * scale, height: naturalSize.height * scale)
         // Sit quietly near the bottom-center (like macOS's volume HUD) instead of blocking center content.
         let bottomMargin = max(44, screen.visibleFrame.height * 0.08)
-        panel.setFrame(NSRect(
+        let targetFrame = NSRect(
             x: screen.visibleFrame.midX - size.width / 2,
             y: screen.visibleFrame.minY + bottomMargin,
             width: size.width,
             height: size.height
-        ), display: true)
+        )
+        if panel.frame != targetFrame {
+            panel.setFrame(targetFrame, display: false)
+        }
         panel.orderFrontRegardless()
         presentation.isVisible = true
     }
@@ -106,11 +109,6 @@ final class SwipeGridOverlayController {
         }
     }
 
-    /// Temporarily excludes the HUD from ScreenCaptureKit snapshots without any visible blink on screen.
-    func setExcludedFromCapture(_ excluded: Bool) {
-        panel?.sharingType = excluded ? .none : .readOnly
-    }
-
     func hide() {
         dismissal?.cancel()
         dismissal = nil
@@ -132,6 +130,8 @@ final class SwipeGridOverlayController {
         panel.ignoresMouseEvents = true
         panel.hidesOnDeactivate = false
         panel.isReleasedWhenClosed = false
+        // Permanently exclude the HUD from ScreenCaptureKit captures with zero per-swipe IPC.
+        panel.sharingType = .none
         // Keep the ordinary AppKit fallback just above the transition window.
         panel.level = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 1)
         panel.collectionBehavior = [.canJoinAllSpaces, .canJoinAllApplications, .fullScreenAuxiliary, .stationary, .ignoresCycle]
@@ -207,8 +207,8 @@ struct SwipeGridOverlayView: View {
             )
             .scaleEffect(scale, anchor: .topLeading)
             .opacity(presentation.isVisible ? 0.86 : 0)
-            .animation(reduceMotion || presentation.isVisible ? nil : .easeOut(duration: 0.13), value: presentation.isVisible)
-            .animation(reduceMotion ? nil : .spring(response: 0.2, dampingFraction: 0.86), value: presentation.selectedID)
+            .animation(reduceMotion || presentation.isVisible ? nil : .easeOut(duration: 0.11), value: presentation.isVisible)
+            .animation(reduceMotion ? nil : .spring(response: 0.14, dampingFraction: 0.88), value: presentation.selectedID)
         }
         .allowsHitTesting(false)
     }

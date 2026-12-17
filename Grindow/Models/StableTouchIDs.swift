@@ -25,6 +25,11 @@ struct StableTouchIDs<Key: Hashable> {
         }
     }
 
+    /// Returns the existing ID for a finger already being tracked, without allocating a new one.
+    func existingID(for key: Key) -> Int32? {
+        ids[key]
+    }
+
     mutating func reset() {
         ids.removeAll()
     }

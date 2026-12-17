@@ -68,6 +68,25 @@ struct TouchReport: Equatable {
     let beganCount: Int
     /// Whether any contact in this event had phase `.ended` or `.cancelled`.
     let lifted: Bool
+    /// Final positions of already-tracked contacts whose phase is `.ended` on this frame
+    /// (excluding `.cancelled`), so staggered and 1-frame flicks preserve their final travel.
+    let liftedContacts: [TouchPoint]
+    /// Trackpad physical `width / height` ratio (`1.0` when unknown; ~`1.55` on MacBook).
+    let aspectRatio: Double
+
+    init(
+        touching: [TouchPoint],
+        beganCount: Int,
+        lifted: Bool,
+        liftedContacts: [TouchPoint] = [],
+        aspectRatio: Double = 1.0
+    ) {
+        self.touching = touching
+        self.beganCount = beganCount
+        self.lifted = lifted
+        self.liftedContacts = liftedContacts
+        self.aspectRatio = aspectRatio
+    }
 }
 
 /// A filtered touch frame ready for `ThreeFingerSwipeRecognizer`.
@@ -90,12 +109,15 @@ struct AcceptedTouches: Equatable {
 ///   restarts the gesture instead of leaving the recognizer wedged.
 struct TouchFilter {
     var staleSeconds: TimeInterval = 0.5
-    var partialHoldSeconds: TimeInterval = 0.15
+    var partialHoldSeconds: TimeInterval = 0.06
 
     private var lastCount: Int = 0
     private var lastIDs: Set<Int32> = []
     private var shortSince: TimeInterval?
     private var lastReportAt: TimeInterval?
+
+    /// True when a transient short/empty non-lift report is currently being held.
+    var isHoldingShortReport: Bool { shortSince != nil }
 
     mutating func reset() {
         lastCount = 0
@@ -234,6 +256,9 @@ struct SwipeInputPipeline {
     /// True if a 4+ finger gesture is currently latched (so macOS 4-finger
     /// Mission Control / App Exposé / Space swipes must pass through untouched).
     var hasExtraFingers: Bool { recognizer.gestureHadExtraFingers }
+
+    /// True while `touchFilter` is briefly holding a short/empty non-lift report.
+    var isHoldingShortReport: Bool { touchFilter.isHoldingShortReport }
 
     /// Decides whether an incoming real Dock-swipe `.began` on `axis` at `timestamp`
     /// belongs to an active 3-finger Grindow gesture and should be suppressed.
@@ -393,7 +418,7 @@ struct SwipeInputPipeline {
             return outputs
         }
 
-        if let event = recognizer.process(accepted.touches) {
+        if let event = recognizer.process(accepted.touches, xAspectRatio: Float(report.aspectRatio)) {
             switch event {
             case .began:
                 outputs.append(.began)
@@ -429,19 +454,204 @@ struct InteractiveHorizontalOutcome: Equatable {
     let targetSpaceID: UInt64?
 }
 
-/// Both the native Dock stream and Grindow's slide use the same normalized travel.
-enum SwipeResponse {
-    static let lockDelta = 0.012
-    static let dominance = 1.25
-    static let gain = 2.2
-    static let highlight = 0.12
-    static let glideThreshold = 0.65
-    static let glideTarget = 0.72
-    static let glideDuration = 0.070
+/// Result of querying whether an interactive drag can start for a direction.
+enum DragPlanQuery<Plan> {
+    case ready(Plan)
+    /// Another Space transition is finishing confirmation (~10–40ms); retry on the
+    /// next touch frame instead of permanently declining this gesture.
+    case busy
+    case unavailable
+}
 
-    static func commits(progress: Double, velocity: Double) -> Bool {
-        abs(progress) >= 0.28 || (abs(progress) >= 0.06 && abs(velocity) >= 0.9
-            && progress.sign == velocity.sign)
+/// Sliding-window velocity and pullback tracker shared by both horizontal and
+/// overlay drags. Immune to duplicate/stationary frames and fingertip roll-off
+/// right before lift, while still honoring deliberate reversals and pauses.
+struct SwipeVelocityTracker: Equatable {
+    struct Sample: Equatable {
+        let time: TimeInterval
+        let progress: Double
+    }
+
+    private var samples: [Sample] = []
+    private(set) var peakSignedProgress: Double = 0
+    private(set) var peakForwardVelocity: Double = 0
+    private(set) var peakForwardVelocityTime: TimeInterval?
+
+    private let windowSeconds: TimeInterval = 0.065
+    private let recentPeakSeconds: TimeInterval = 0.085
+
+    mutating func reset() {
+        samples.removeAll(keepingCapacity: true)
+        peakSignedProgress = 0
+        peakForwardVelocity = 0
+        peakForwardVelocityTime = nil
+    }
+
+    mutating func record(progress: Double, at timestamp: TimeInterval) {
+        if let last = samples.last {
+            if timestamp < last.time {
+                reset()
+            } else if abs(progress - last.progress) < 0.0002 {
+                // Ignore duplicate/sub-pixel coalesced frames so they don't zero out
+                // flick velocity; only record once fingers actually pause (>= 25ms).
+                if (timestamp - last.time) >= 0.025 {
+                    samples.append(Sample(time: timestamp, progress: progress))
+                    trim(before: timestamp - windowSeconds)
+                }
+                return
+            } else if (timestamp - last.time) < 0.002 {
+                // Replace sub-2ms coalesced burst in place to avoid derivative spikes.
+                samples[samples.count - 1] = Sample(time: timestamp, progress: progress)
+                updatePeaks(progress: progress, at: timestamp)
+                return
+            }
+        }
+
+        samples.append(Sample(time: timestamp, progress: progress))
+        trim(before: timestamp - windowSeconds)
+        updatePeaks(progress: progress, at: timestamp)
+    }
+
+    private mutating func trim(before cutoff: TimeInterval) {
+        while samples.count > 2, let first = samples.first, first.time < cutoff {
+            samples.removeFirst()
+        }
+        if samples.count > 16 {
+            samples.removeFirst(samples.count - 16)
+        }
+    }
+
+    private mutating func updatePeaks(progress: Double, at timestamp: TimeInterval) {
+        if progress == 0 {
+            peakSignedProgress = 0
+        } else if peakSignedProgress != 0 && peakSignedProgress.sign != progress.sign {
+            // Crossed zero to the opposite side (bidirectional horizontal drag).
+            peakSignedProgress = progress
+            peakForwardVelocity = 0
+            peakForwardVelocityTime = nil
+        } else if abs(progress) > abs(peakSignedProgress) {
+            peakSignedProgress = progress
+        }
+
+        let v = windowedVelocity()
+        if progress != 0, v != 0, v.sign == progress.sign {
+            if peakForwardVelocity != 0 && peakForwardVelocity.sign != v.sign {
+                peakForwardVelocity = 0
+                peakForwardVelocityTime = nil
+            }
+            if abs(v) >= abs(peakForwardVelocity)
+                || (peakForwardVelocityTime.map { timestamp - $0 > recentPeakSeconds } ?? true) {
+                peakForwardVelocity = v
+                peakForwardVelocityTime = timestamp
+            }
+        }
+    }
+
+    /// Velocity over the recent sliding window (`progress / second`).
+    func windowedVelocity() -> Double {
+        guard let latest = samples.last, samples.count >= 2 else { return 0 }
+        for sample in samples {
+            let dt = latest.time - sample.time
+            if dt >= 0.004 {
+                return (latest.progress - sample.progress) / dt
+            }
+        }
+        let first = samples[0]
+        let dt = latest.time - first.time
+        return dt > 0 ? (latest.progress - first.progress) / dt : 0
+    }
+
+    /// Evaluates release velocity and whether the user deliberately pulled back toward 0.
+    func evaluateRelease(progress: Double, at liftTime: TimeInterval?) -> (velocity: Double, pulledBack: Bool) {
+        guard progress != 0 else { return (0, false) }
+        let sign: Double = progress > 0 ? 1 : -1
+        let now = liftTime ?? samples.last?.time ?? 0
+        let winVel = windowedVelocity()
+        let signedWinVel = winVel * sign
+
+        let sameSidePeak = (peakSignedProgress * sign > 0) ? abs(peakSignedProgress) : abs(progress)
+        let pullback = max(0, sameSidePeak - abs(progress))
+
+        let activelyReversing = signedWinVel <= -0.45
+        let draggedBack = pullback >= 0.055 && signedWinVel <= 0.15
+        if activelyReversing || draggedBack {
+            return (winVel, true)
+        }
+
+        // If the user held still for >= 90ms after moving, don't carry an old flick velocity.
+        let idleBeforeLift = samples.last.map { max(0, now - $0.time) } ?? 0
+        if idleBeforeLift >= 0.090 {
+            return (0, false)
+        }
+
+        // Preserve fresh peak forward flick velocity across natural 1-2 frame lift roll-off.
+        if let peakTime = peakForwardVelocityTime,
+           (now - peakTime) <= recentPeakSeconds,
+           peakForwardVelocity.sign == progress.sign,
+           abs(peakForwardVelocity) > abs(winVel) {
+            return (peakForwardVelocity, false)
+        }
+        return (winVel, false)
+    }
+}
+
+/// Both the native Dock stream and Grindow's slide use the same isotropic travel.
+enum SwipeResponse {
+    static let lockDelta = 0.010
+    static let dominance = 1.25
+    static let gain = 2.6
+    static let highlight = 0.10
+    static let glideThreshold = 0.56
+    static let glideTarget = 0.65
+    static let glideDuration = 0.032
+
+    static func commits(progress: Double, velocity: Double, pulledBack: Bool = false) -> Bool {
+        let dist = abs(progress)
+        guard dist > 0 else { return false }
+        if pulledBack {
+            return dist >= 0.45 && (velocity * (progress > 0 ? 1 : -1)) > -1.2
+        }
+        if dist >= 0.20 {
+            return true
+        }
+        return dist >= 0.035 && abs(velocity) >= 0.75 && progress.sign == velocity.sign
+    }
+
+    /// Velocity-coupled duration for an overlay commit slide-out (`0.052s...0.155s`):
+    /// faster flicks finish proportionally faster so the slide never lags behind the user's hand.
+    static func commitSlideDuration(remaining: Double, velocity: Double, speed: TransitionSpeed) -> TimeInterval {
+        let clampedRemaining = max(0.05, min(1.0, remaining))
+        let base: TimeInterval = (speed == .smooth) ? 0.145 : 0.092
+        let minDur: TimeInterval = (speed == .smooth) ? 0.072 : 0.052
+        let maxDur: TimeInterval = (speed == .smooth) ? 0.155 : 0.100
+        let speedFactor = 1.0 / (1.0 + max(0.0, abs(velocity) - 1.0) * 0.14)
+        return max(minDur, min(maxDur, base * sqrt(clampedRemaining) * speedFactor))
+    }
+
+    /// Filters touching + ended contacts to already-tracked fingers with sane deltas
+    /// so staggered lifts and 1-frame flicks never discard the final motion frame.
+    static func trackedLiftContacts(
+        touching: [TouchPoint],
+        lifted: [TouchPoint],
+        startPositions: [Int32: (x: Float, y: Float)],
+        lastPositions: [Int32: (x: Float, y: Float)]
+    ) -> [TouchPoint] {
+        var result: [TouchPoint] = []
+        var seen = Set<Int32>()
+        for contact in touching where startPositions[contact.id] != nil {
+            if seen.insert(contact.id).inserted {
+                result.append(contact)
+            }
+        }
+        for contact in lifted where startPositions[contact.id] != nil {
+            guard !seen.contains(contact.id),
+                  contact.x.isFinite, contact.y.isFinite else { continue }
+            let ref = lastPositions[contact.id] ?? startPositions[contact.id]!
+            guard abs(contact.x - ref.x) <= 0.35, abs(contact.y - ref.y) <= 0.35 else { continue }
+            seen.insert(contact.id)
+            result.append(contact)
+        }
+        return result
     }
 }
 
@@ -462,7 +672,13 @@ struct InteractiveHorizontalDrag {
     var verticalDeclineDelta: Double = 0.030
     var verticalDeclineDominance: Double = 1.5
     private(set) var activePlan: InteractiveHorizontalPlan?
+    /// Most recent active plan, preserved across `finishOnLift()`/`abort()` so single-frame
+    /// flicks that begin and end in one call still have the display coordinates for CGEventPost.
+    private(set) var lastActivePlan: InteractiveHorizontalPlan?
     var isActive: Bool { activePlan != nil }
+
+    /// Last evaluated lift telemetry for diagnostics.
+    private(set) var lastLiftSummary: (progress: Double, velocity: Double, pulledBack: Bool) = (0, 0, false)
 
     /// Space ID currently being dragged toward when progress exceeds a gentle
     /// preview threshold, or `nil` when back near the starting Space.
@@ -475,21 +691,74 @@ struct InteractiveHorizontalDrag {
 
     private var activeIDs: Set<Int32> = []
     private var startPositions: [Int32: (x: Float, y: Float)] = [:]
+    private var lastPositions: [Int32: (x: Float, y: Float)] = [:]
     private var declinedForGesture = false
     private var lastProgress: Double = 0
-    private var lastTimestamp: TimeInterval?
-    private var smoothedVelocity: Double = 0
+    private var velocityTracker = SwipeVelocityTracker()
 
-    /// Processes an accepted frame of touching fingers.
-    /// `queryPlan` is called at most once per gesture when horizontal movement locks.
+    /// Convenience overload for tests returning `InteractiveHorizontalPlan?`.
     mutating func update(
         contacts: [TouchPoint],
+        liftedContacts: [TouchPoint] = [],
         at timestamp: TimeInterval,
         invertSwipes: Bool,
+        aspectRatio: Double = 1.0,
         queryPlan: (SwipeDirection) -> InteractiveHorizontalPlan?
     ) -> [Action] {
-        guard contacts.count == ThreeFingerSwipeRecognizer.fingerCount else {
-            return finishOnLift()
+        update(
+            contacts: contacts,
+            liftedContacts: liftedContacts,
+            at: timestamp,
+            invertSwipes: invertSwipes,
+            aspectRatio: aspectRatio
+        ) { direction in
+            if let plan = queryPlan(direction) { return .ready(plan) }
+            return .unavailable
+        }
+    }
+
+    /// Processes an accepted frame of touching fingers.
+    mutating func update(
+        contacts: [TouchPoint],
+        liftedContacts: [TouchPoint] = [],
+        at timestamp: TimeInterval,
+        invertSwipes: Bool,
+        aspectRatio: Double = 1.0,
+        queryAvailability: (SwipeDirection) -> DragPlanQuery<InteractiveHorizontalPlan>
+    ) -> [Action] {
+        let isoScale = max(1.0, aspectRatio)
+        if contacts.count != ThreeFingerSwipeRecognizer.fingerCount {
+            let trackedFinal = SwipeResponse.trackedLiftContacts(
+                touching: contacts,
+                lifted: liftedContacts,
+                startPositions: startPositions,
+                lastPositions: lastPositions
+            )
+            if isActive {
+                var actions: [Action] = []
+                if !trackedFinal.isEmpty {
+                    actions.append(contentsOf: applyActiveFrame(trackedFinal, at: timestamp, invertSwipes: invertSwipes, isoScale: isoScale))
+                }
+                actions.append(contentsOf: finishOnLift(at: timestamp))
+                return actions
+            }
+            if !declinedForGesture,
+               trackedFinal.count == ThreeFingerSwipeRecognizer.fingerCount,
+               Set(trackedFinal.map(\.id)) == activeIDs,
+               !activeIDs.isEmpty {
+                var actions = tryBeginDrag(
+                    with: trackedFinal,
+                    at: timestamp,
+                    invertSwipes: invertSwipes,
+                    isoScale: isoScale,
+                    queryAvailability: queryAvailability
+                )
+                if isActive {
+                    actions.append(contentsOf: finishOnLift(at: timestamp))
+                    return actions
+                }
+            }
+            return finishOnLift(at: timestamp)
         }
 
         let ids = Set(contacts.map(\.id))
@@ -500,45 +769,75 @@ struct InteractiveHorizontalDrag {
             }
             activeIDs = ids
             startPositions = Dictionary(uniqueKeysWithValues: contacts.map { ($0.id, ($0.x, $0.y)) })
+            lastPositions = startPositions
             declinedForGesture = false
             lastProgress = 0
-            lastTimestamp = timestamp
-            smoothedVelocity = 0
+            velocityTracker.reset()
+            velocityTracker.record(progress: 0, at: timestamp)
             return actions
         }
 
+        if isActive {
+            return applyActiveFrame(contacts, at: timestamp, invertSwipes: invertSwipes, isoScale: isoScale)
+        }
+
+        return tryBeginDrag(
+            with: contacts,
+            at: timestamp,
+            invertSwipes: invertSwipes,
+            isoScale: isoScale,
+            queryAvailability: queryAvailability
+        )
+    }
+
+    private mutating func averageDelta(for contacts: [TouchPoint], isoScale: Double) -> (isoDX: Double, avgDY: Double)? {
         var sumDX: Double = 0
         var sumDY: Double = 0
+        var count: Double = 0
         for contact in contacts {
             guard let start = startPositions[contact.id] else { continue }
             sumDX += Double(contact.x - start.x)
             sumDY += Double(contact.y - start.y)
+            lastPositions[contact.id] = (contact.x, contact.y)
+            count += 1
         }
-        let avgDX = sumDX / Double(contacts.count)
-        let avgDY = sumDY / Double(contacts.count)
+        guard count > 0 else { return nil }
+        return ((sumDX / count) * isoScale, sumDY / count)
+    }
 
-        if let plan = activePlan {
-            let signedDX = invertSwipes ? -avgDX : avgDX
-            let clamped = clampProgress(signedDX * SwipeResponse.gain, plan: plan)
-            if let prevT = lastTimestamp, timestamp > prevT {
-                let dt = timestamp - prevT
-                let instVel = (clamped - lastProgress) / dt
-                smoothedVelocity = smoothedVelocity * 0.45 + instVel * 0.55
-            }
-            lastTimestamp = timestamp
-            if abs(clamped - lastProgress) < 0.0005 {
-                return []
-            }
-            lastProgress = clamped
-            return [.changed(progress: clamped)]
+    private mutating func applyActiveFrame(
+        _ contacts: [TouchPoint],
+        at timestamp: TimeInterval,
+        invertSwipes: Bool,
+        isoScale: Double
+    ) -> [Action] {
+        guard let plan = activePlan, let delta = averageDelta(for: contacts, isoScale: isoScale) else {
+            return []
+        }
+        let signedDX = invertSwipes ? -delta.isoDX : delta.isoDX
+        let clamped = clampProgress(signedDX * SwipeResponse.gain, plan: plan)
+        velocityTracker.record(progress: clamped, at: timestamp)
+        if abs(clamped - lastProgress) < 0.0005 {
+            return []
+        }
+        lastProgress = clamped
+        return [.changed(progress: clamped)]
+    }
+
+    private mutating func tryBeginDrag(
+        with contacts: [TouchPoint],
+        at timestamp: TimeInterval,
+        invertSwipes: Bool,
+        isoScale: Double,
+        queryAvailability: (SwipeDirection) -> DragPlanQuery<InteractiveHorizontalPlan>
+    ) -> [Action] {
+        guard !declinedForGesture, let delta = averageDelta(for: contacts, isoScale: isoScale) else {
+            return []
         }
 
-        guard !declinedForGesture else { return [] }
-
-        let absDX = abs(avgDX)
-        let absDY = abs(avgDY)
+        let absDX = abs(delta.isoDX)
+        let absDY = abs(delta.avgDY)
         if absDY >= verticalDeclineDelta && absDY > absDX * verticalDeclineDominance {
-            // Vertical gesture: decline interactive horizontal drag for this gesture.
             declinedForGesture = true
             return []
         }
@@ -547,9 +846,16 @@ struct InteractiveHorizontalDrag {
             return []
         }
 
-        let rawDirection: SwipeDirection = avgDX > 0 ? .right : .left
+        let rawDirection: SwipeDirection = delta.isoDX > 0 ? .right : .left
         let navigationDirection = invertSwipes ? rawDirection.reversed : rawDirection
-        guard let plan = queryPlan(navigationDirection) else {
+        let plan: InteractiveHorizontalPlan
+        switch queryAvailability(navigationDirection) {
+        case .ready(let p):
+            plan = p
+        case .busy:
+            // Previous switch is finishing confirmation (~10-40ms); retry on next frame.
+            return []
+        case .unavailable:
             declinedForGesture = true
             return []
         }
@@ -562,34 +868,36 @@ struct InteractiveHorizontalDrag {
         }
 
         activePlan = plan
-        let signedDX = invertSwipes ? -avgDX : avgDX
+        lastActivePlan = plan
+        let signedDX = invertSwipes ? -delta.isoDX : delta.isoDX
         let initialProgress = clampProgress(signedDX * SwipeResponse.gain, plan: plan)
-        if let prevT = lastTimestamp, timestamp > prevT {
-            smoothedVelocity = initialProgress / (timestamp - prevT)
-        }
+        velocityTracker.record(progress: initialProgress, at: timestamp)
         lastProgress = initialProgress
-        lastTimestamp = timestamp
         return [.began(progress: 0), .changed(progress: initialProgress)]
     }
 
     /// Clean finger lift: commits if travel or flick velocity crosses threshold, else rubber-bands back.
-    mutating func finishOnLift() -> [Action] {
+    mutating func finishOnLift(at timestamp: TimeInterval? = nil) -> [Action] {
         guard let plan = activePlan else {
             resetTrackingOnly()
             return []
         }
         let progress = lastProgress
-        let vel = smoothedVelocity
+        let release = velocityTracker.evaluateRelease(progress: progress, at: timestamp)
+        lastLiftSummary = (progress, release.velocity, release.pulledBack)
         resetAll()
 
-        let shouldCommit = SwipeResponse.commits(progress: progress, velocity: vel)
+        let shouldCommit = SwipeResponse.commits(
+            progress: progress,
+            velocity: release.velocity,
+            pulledBack: release.pulledBack
+        )
         let targetID: UInt64? = progress > 0 ? plan.rightTargetSpaceID : (progress < 0 ? plan.leftTargetSpaceID : nil)
         if shouldCommit, let targetID {
             let sign: Double = progress > 0 ? 1 : -1
-            // Gentle native-like release velocity (WindowServer snaps instantaneously
-            // if velocity is ~180+; callers smoothly glide progress past 0.55 first
-            // when lifting early so WindowServer always glides cleanly to 100%).
-            let exitVelocity = sign * min(max(abs(vel) * 2.5, 3.0), 12.0)
+            // Crisp, native-like release velocity: WindowServer snaps instantaneously
+            // above ~180, while 16..36 glides smoothly and never rebounds past glideThreshold.
+            let exitVelocity = sign * min(max(abs(release.velocity) * 3.5, 16.0), 36.0)
             let outcome = InteractiveHorizontalOutcome(displayID: plan.displayID, committed: true, targetSpaceID: targetID)
             return [.ended(progress: progress, velocity: exitVelocity, outcome: outcome)]
         } else {
@@ -605,6 +913,7 @@ struct InteractiveHorizontalDrag {
             return []
         }
         let progress = lastProgress
+        lastLiftSummary = (progress, 0, false)
         resetAll()
         let outcome = InteractiveHorizontalOutcome(displayID: plan.displayID, committed: false, targetSpaceID: nil)
         return [.cancelled(progress: progress, outcome: outcome)]
@@ -619,10 +928,10 @@ struct InteractiveHorizontalDrag {
     private mutating func resetTrackingOnly() {
         activeIDs.removeAll()
         startPositions.removeAll(keepingCapacity: true)
+        lastPositions.removeAll(keepingCapacity: true)
         declinedForGesture = false
         lastProgress = 0
-        lastTimestamp = nil
-        smoothedVelocity = 0
+        velocityTracker.reset()
     }
 
     private mutating func resetAll() {
@@ -661,13 +970,16 @@ struct InteractiveOverlayDrag {
     enum Action: Equatable {
         case began(plan: InteractiveOverlayPlan, progress: Double)
         case changed(progress: Double)
-        case finished(plan: InteractiveOverlayPlan, progress: Double, committed: Bool)
+        case finished(plan: InteractiveOverlayPlan, progress: Double, velocity: Double, committed: Bool)
     }
 
     var edgeRubberBandLimit: Double = 0.14
 
     private(set) var activePlan: InteractiveOverlayPlan?
     var isActive: Bool { activePlan != nil }
+
+    /// Last evaluated lift telemetry for diagnostics.
+    private(set) var lastLiftSummary: (progress: Double, velocity: Double, pulledBack: Bool) = (0, 0, false)
 
     var previewTargetSpaceID: UInt64? {
         guard let plan = activePlan, let target = plan.targetSpaceID, lastProgress >= SwipeResponse.highlight else {
@@ -678,19 +990,73 @@ struct InteractiveOverlayDrag {
 
     private var activeIDs: Set<Int32> = []
     private var startPositions: [Int32: (x: Float, y: Float)] = [:]
+    private var lastPositions: [Int32: (x: Float, y: Float)] = [:]
     private var declinedForGesture = false
     private var lastProgress: Double = 0
-    private var lastTimestamp: TimeInterval?
-    private var smoothedVelocity: Double = 0
+    private var velocityTracker = SwipeVelocityTracker()
+
+    /// Convenience overload for tests returning `InteractiveOverlayPlan?`.
+    mutating func update(
+        contacts: [TouchPoint],
+        liftedContacts: [TouchPoint] = [],
+        at timestamp: TimeInterval,
+        invertSwipes: Bool,
+        aspectRatio: Double = 1.0,
+        queryPlan: (SwipeDirection) -> InteractiveOverlayPlan?
+    ) -> [Action] {
+        update(
+            contacts: contacts,
+            liftedContacts: liftedContacts,
+            at: timestamp,
+            invertSwipes: invertSwipes,
+            aspectRatio: aspectRatio
+        ) { direction in
+            if let plan = queryPlan(direction) { return .ready(plan) }
+            return .unavailable
+        }
+    }
 
     mutating func update(
         contacts: [TouchPoint],
+        liftedContacts: [TouchPoint] = [],
         at timestamp: TimeInterval,
         invertSwipes: Bool,
-        queryPlan: (SwipeDirection) -> InteractiveOverlayPlan?
+        aspectRatio: Double = 1.0,
+        queryAvailability: (SwipeDirection) -> DragPlanQuery<InteractiveOverlayPlan>
     ) -> [Action] {
-        guard contacts.count == ThreeFingerSwipeRecognizer.fingerCount else {
-            return finishOnLift()
+        let isoScale = max(1.0, aspectRatio)
+        if contacts.count != ThreeFingerSwipeRecognizer.fingerCount {
+            let trackedFinal = SwipeResponse.trackedLiftContacts(
+                touching: contacts,
+                lifted: liftedContacts,
+                startPositions: startPositions,
+                lastPositions: lastPositions
+            )
+            if isActive {
+                var actions: [Action] = []
+                if !trackedFinal.isEmpty {
+                    actions.append(contentsOf: applyActiveFrame(trackedFinal, at: timestamp, invertSwipes: invertSwipes, isoScale: isoScale))
+                }
+                actions.append(contentsOf: finishOnLift(at: timestamp))
+                return actions
+            }
+            if !declinedForGesture,
+               trackedFinal.count == ThreeFingerSwipeRecognizer.fingerCount,
+               Set(trackedFinal.map(\.id)) == activeIDs,
+               !activeIDs.isEmpty {
+                var actions = tryBeginDrag(
+                    with: trackedFinal,
+                    at: timestamp,
+                    invertSwipes: invertSwipes,
+                    isoScale: isoScale,
+                    queryAvailability: queryAvailability
+                )
+                if isActive {
+                    actions.append(contentsOf: finishOnLift(at: timestamp))
+                    return actions
+                }
+            }
+            return finishOnLift(at: timestamp)
         }
 
         let ids = Set(contacts.map(\.id))
@@ -701,78 +1067,114 @@ struct InteractiveOverlayDrag {
             }
             activeIDs = ids
             startPositions = Dictionary(uniqueKeysWithValues: contacts.map { ($0.id, ($0.x, $0.y)) })
+            lastPositions = startPositions
             declinedForGesture = false
             lastProgress = 0
-            lastTimestamp = timestamp
-            smoothedVelocity = 0
+            velocityTracker.reset()
+            velocityTracker.record(progress: 0, at: timestamp)
             return actions
         }
 
+        if isActive {
+            return applyActiveFrame(contacts, at: timestamp, invertSwipes: invertSwipes, isoScale: isoScale)
+        }
+
+        return tryBeginDrag(
+            with: contacts,
+            at: timestamp,
+            invertSwipes: invertSwipes,
+            isoScale: isoScale,
+            queryAvailability: queryAvailability
+        )
+    }
+
+    private mutating func averageDelta(for contacts: [TouchPoint], isoScale: Double) -> (isoDX: Double, avgDY: Double)? {
         var sumDX: Double = 0
         var sumDY: Double = 0
+        var count: Double = 0
         for contact in contacts {
             guard let start = startPositions[contact.id] else { continue }
             sumDX += Double(contact.x - start.x)
             sumDY += Double(contact.y - start.y)
+            lastPositions[contact.id] = (contact.x, contact.y)
+            count += 1
         }
-        let avgDX = sumDX / Double(contacts.count)
-        let avgDY = sumDY / Double(contacts.count)
+        guard count > 0 else { return nil }
+        return ((sumDX / count) * isoScale, sumDY / count)
+    }
 
-        if let plan = activePlan {
-            let progress = computeProgress(avgDX: avgDX, avgDY: avgDY, plan: plan, invertSwipes: invertSwipes)
-            if let prevT = lastTimestamp, timestamp > prevT {
-                let dt = timestamp - prevT
-                let instVel = (progress - lastProgress) / dt
-                smoothedVelocity = smoothedVelocity * 0.45 + instVel * 0.55
-            }
-            lastTimestamp = timestamp
-            if abs(progress - lastProgress) < 0.0005 {
-                return []
-            }
-            lastProgress = progress
-            return [.changed(progress: progress)]
+    private mutating func applyActiveFrame(
+        _ contacts: [TouchPoint],
+        at timestamp: TimeInterval,
+        invertSwipes: Bool,
+        isoScale: Double
+    ) -> [Action] {
+        guard let plan = activePlan, let delta = averageDelta(for: contacts, isoScale: isoScale) else {
+            return []
+        }
+        let progress = computeProgress(isoDX: delta.isoDX, avgDY: delta.avgDY, plan: plan, invertSwipes: invertSwipes)
+        velocityTracker.record(progress: progress, at: timestamp)
+        if abs(progress - lastProgress) < 0.0005 {
+            return []
+        }
+        lastProgress = progress
+        return [.changed(progress: progress)]
+    }
+
+    private mutating func tryBeginDrag(
+        with contacts: [TouchPoint],
+        at timestamp: TimeInterval,
+        invertSwipes: Bool,
+        isoScale: Double,
+        queryAvailability: (SwipeDirection) -> DragPlanQuery<InteractiveOverlayPlan>
+    ) -> [Action] {
+        guard !declinedForGesture, let delta = averageDelta(for: contacts, isoScale: isoScale) else {
+            return []
         }
 
-        guard !declinedForGesture else { return [] }
-
-        let absDX = abs(avgDX)
-        let absDY = abs(avgDY)
+        let absDX = abs(delta.isoDX)
+        let absDY = abs(delta.avgDY)
         let rawDirection: SwipeDirection
         if absDY >= SwipeResponse.lockDelta && absDY >= absDX * SwipeResponse.dominance {
-            rawDirection = avgDY > 0 ? .up : .down
+            rawDirection = delta.avgDY > 0 ? .up : .down
         } else if absDX >= SwipeResponse.lockDelta && absDX >= absDY * SwipeResponse.dominance {
-            rawDirection = avgDX > 0 ? .right : .left
+            rawDirection = delta.isoDX > 0 ? .right : .left
         } else {
             return []
         }
 
         let navigationDirection = invertSwipes ? rawDirection.reversed : rawDirection
-        guard let plan = queryPlan(navigationDirection) else {
+        let plan: InteractiveOverlayPlan
+        switch queryAvailability(navigationDirection) {
+        case .ready(let p):
+            plan = p
+        case .busy:
+            return []
+        case .unavailable:
             declinedForGesture = true
             return []
         }
 
         activePlan = plan
-        let initialProgress = computeProgress(avgDX: avgDX, avgDY: avgDY, plan: plan, invertSwipes: invertSwipes)
-        if let prevT = lastTimestamp, timestamp > prevT {
-            smoothedVelocity = initialProgress / (timestamp - prevT)
-        }
+        let initialProgress = computeProgress(isoDX: delta.isoDX, avgDY: delta.avgDY, plan: plan, invertSwipes: invertSwipes)
+        velocityTracker.record(progress: initialProgress, at: timestamp)
         lastProgress = initialProgress
-        lastTimestamp = timestamp
         return [.began(plan: plan, progress: initialProgress)]
     }
 
-    mutating func finishOnLift() -> [Action] {
+    mutating func finishOnLift(at timestamp: TimeInterval? = nil) -> [Action] {
         guard let plan = activePlan else {
             resetTrackingOnly()
             return []
         }
         let progress = lastProgress
-        let vel = smoothedVelocity
+        let release = velocityTracker.evaluateRelease(progress: progress, at: timestamp)
+        lastLiftSummary = (progress, release.velocity, release.pulledBack)
         resetAll()
 
-        let shouldCommit = plan.targetSpaceID != nil && SwipeResponse.commits(progress: progress, velocity: vel)
-        return [.finished(plan: plan, progress: progress, committed: shouldCommit)]
+        let shouldCommit = plan.targetSpaceID != nil
+            && SwipeResponse.commits(progress: progress, velocity: release.velocity, pulledBack: release.pulledBack)
+        return [.finished(plan: plan, progress: progress, velocity: release.velocity, committed: shouldCommit)]
     }
 
     mutating func abort() -> [Action] {
@@ -781,12 +1183,13 @@ struct InteractiveOverlayDrag {
             return []
         }
         let progress = lastProgress
+        lastLiftSummary = (progress, 0, false)
         resetAll()
-        return [.finished(plan: plan, progress: progress, committed: false)]
+        return [.finished(plan: plan, progress: progress, velocity: 0, committed: false)]
     }
 
     private func computeProgress(
-        avgDX: Double,
+        isoDX: Double,
         avgDY: Double,
         plan: InteractiveOverlayPlan,
         invertSwipes: Bool
@@ -798,9 +1201,9 @@ struct InteractiveOverlayDrag {
         case .up:
             signedDelta = invertSwipes ? -avgDY : avgDY
         case .right:
-            signedDelta = invertSwipes ? -avgDX : avgDX
+            signedDelta = invertSwipes ? -isoDX : isoDX
         case .left:
-            signedDelta = invertSwipes ? avgDX : -avgDX
+            signedDelta = invertSwipes ? isoDX : -isoDX
         }
         let raw = max(0.0, signedDelta * SwipeResponse.gain)
         if plan.targetSpaceID == nil {
@@ -813,10 +1216,10 @@ struct InteractiveOverlayDrag {
     private mutating func resetTrackingOnly() {
         activeIDs.removeAll()
         startPositions.removeAll(keepingCapacity: true)
+        lastPositions.removeAll(keepingCapacity: true)
         declinedForGesture = false
         lastProgress = 0
-        lastTimestamp = nil
-        smoothedVelocity = 0
+        velocityTracker.reset()
     }
 
     private mutating func resetAll() {

@@ -24,8 +24,14 @@ final class SpaceTransitionAnimator {
     private var activeGeneration: UInt64 = 0
     private var isAnimatingOut = false
     private var isAnimatingCommitOut = false
+    private var isAnimatingCancelBack = false
     private var commitSwitchConfirmed = false
+    private var hasIncomingPreview = false
     private var pendingCommitCompletion: (() -> Void)?
+    private var pendingCancelCompletion: (() -> Void)?
+    private var switchWakeContinuation: CheckedContinuation<Void, Never>?
+    private var switchWakeTimerTask: Task<Void, Never>?
+    private var switchWakeToken: UInt64 = 0
     private var failsafeTask: Task<Void, Never>?
     private var cachedFilters: [CGDirectDisplayID: Any] = [:]
     private var initializedCapture = false
@@ -33,6 +39,9 @@ final class SpaceTransitionAnimator {
 
     private var previews = SpacePreviewCache()
     private var settledCapture: Task<Void, Never>?
+    /// Records the most recent confirmed landing so rapid back-to-back swipes
+    /// (< 350ms after landing with no user input) can start at 0ms capture latency.
+    private var lastLanded: (displayID: String, spaceID: UInt64, at: TimeInterval)?
 
     func retainPreviews(in displays: [DisplaySpaces]) {
         previews.retainSpaces(in: displays)
@@ -47,15 +56,13 @@ final class SpaceTransitionAnimator {
     private var interactiveReady = false
     private var latestInteractiveProgress: Double = 0
     private var renderedInteractiveProgress: Double = 0
-    private var pendingInteractiveFinish: (committed: Bool, speed: TransitionSpeed, onComplete: (Bool) -> Void)?
+    private var pendingInteractiveFinish: (committed: Bool, velocity: Double, speed: TransitionSpeed, onComplete: (Bool) -> Void)?
     private var isSpaceCurrentCheck: ((String, UInt64) -> Bool)?
     private var liveStripDeltaLookup: ((String, UInt64) -> Int?)?
     private var onTargetLandedHandler: ((String, UInt64) -> Void)?
 
     /// Invoked right after the transition overlay orders front so the HUD stays strictly on top.
     var onPresented: (() -> Void)?
-    /// Exclude the HUD during capture without ordering it out.
-    var onCaptureExclusionChanged: ((Bool) -> Void)?
 
     private init() {
         screenObserver = NotificationCenter.default.addObserver(
@@ -78,17 +85,29 @@ final class SpaceTransitionAnimator {
         activeDirection != nil || interactivePlan != nil
     }
 
-    /// True while a transition is capturing, dragging, reverting, or waiting for macOS to
-    /// confirm a committed switch underneath (false only during the final glide after switch confirmed).
+    /// True while a transition is capturing, actively dragging, or waiting for macOS
+    /// to confirm a committed switch underneath. False during cancel/edge bounce-backs
+    /// and during the final glide after the switch is confirmed, so new swipes start immediately.
     var isBlockingNewGesture: Bool {
         guard isOverlayActive else { return false }
+        if isAnimatingCancelBack { return false }
         return !(isAnimatingCommitOut && commitSwitchConfirmed)
+    }
+
+    /// Wakes an in-flight switch confirmation loop immediately on `activeSpaceDidChangeNotification`.
+    func notifyActiveSpaceChanged() {
+        switchWakeTimerTask?.cancel()
+        switchWakeTimerTask = nil
+        let cont = switchWakeContinuation
+        switchWakeContinuation = nil
+        cont?.resume()
     }
 
     /// Clears cached ScreenCaptureKit filters and Space previews (e.g. when displays change).
     func invalidateCaptureCache() {
         cachedFilters.removeAll()
         previews.clear()
+        lastLanded = nil
         discardPrefetch()
     }
 
@@ -102,18 +121,38 @@ final class SpaceTransitionAnimator {
         inFlightPrefetch = nil
     }
 
+    /// True if keyboard, pointer click, or scroll input occurred after `capturedAt`
+    /// (meaning the visible pixels on the current Space may have changed).
+    private func hasUserInputSince(_ capturedAt: TimeInterval) -> Bool {
+        let age = ProcessInfo.processInfo.systemUptime - capturedAt
+        guard age > 0 else { return false }
+        let types: [CGEventType] = [.keyDown, .leftMouseDown, .rightMouseDown, .scrollWheel]
+        for type in types {
+            let since = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: type)
+            if since >= 0 && since < age {
+                return true
+            }
+        }
+        return false
+    }
+
     /// One capture after a completed visit, never a background tour through
     /// Spaces. New input and cache invalidation both cancel this work.
-    func rememberLanding(displayID: String, spaceID: UInt64) {
+    func rememberLanding(displayID: String, spaceID: UInt64, delayMilliseconds: Int = 350) {
+        if spaceID != 0 {
+            lastLanded = (displayID, spaceID, ProcessInfo.processInfo.systemUptime)
+        }
         guard #available(macOS 14.0, *), spaceID != 0, AppSettings.shared.isEnabled,
               AccessibilityHelper.shared.isGranted,
               AppSettings.shared.transitionSpeed != .instant, isScreenRecordingGranted,
               !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
         settledCapture?.cancel()
         settledCapture = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(550))
+            if delayMilliseconds > 0 {
+                try? await Task.sleep(for: .milliseconds(delayMilliseconds))
+            }
             guard !Task.isCancelled, let self, !self.isOverlayActive, !GestureInterceptor.shared.isTrackingSwipe,
-                  !SpaceManager.shared.isSwitching, !strafe_is_expose_active(),
+                  !SpaceManager.shared.isSwitching, !SpaceManager.shared.isExposeActiveCached(),
                   self.isScreenRecordingGranted,
                   SpaceManager.shared.isLiveCurrentSpace(spaceID, onDisplay: displayID),
                   let (screen, number) = SpaceManager.shared.screenAndDisplayNumber(forDisplayUUID: displayID) else { return }
@@ -122,7 +161,9 @@ final class SpaceTransitionAnimator {
             guard let image = await self.captureDisplay(displayNumber: number, frame: frame, scale: scale),
                   !Task.isCancelled, !self.isOverlayActive, !GestureInterceptor.shared.isTrackingSwipe,
                   SpaceManager.shared.isLiveCurrentSpace(spaceID, onDisplay: displayID) else { return }
+            let now = ProcessInfo.processInfo.systemUptime
             self.previews.store(image, on: displayID, for: spaceID)
+            self.prefetchedSnapshot = (displayID, spaceID, image, now)
         }
     }
 
@@ -199,7 +240,7 @@ final class SpaceTransitionAnimator {
         if let existing = prefetchedSnapshot,
            existing.displayID == displayID,
            existing.spaceID == spaceID,
-           (now - existing.at) < 0.35 {
+           ((now - existing.at) < 0.35 || ((now - existing.at) < 2.5 && !hasUserInputSince(existing.at))) {
             return
         }
         if let running = inFlightPrefetch,
@@ -225,13 +266,20 @@ final class SpaceTransitionAnimator {
     }
 
     /// If a previous committed transition has already landed underneath and is just
-    /// finishing its slide-out animation, tear it down immediately for rapid next swipes.
+    /// finishing its slide-out animation, or a cancel/edge bounce-back is running,
+    /// tear it down immediately for rapid next swipes.
     func finishCommitSlideImmediatelyIfNeeded() {
-        guard isAnimatingCommitOut, commitSwitchConfirmed else { return }
-        let completion = pendingCommitCompletion
-        pendingCommitCompletion = nil
-        cancel()
-        completion?()
+        if isAnimatingCommitOut && commitSwitchConfirmed {
+            let completion = pendingCommitCompletion
+            pendingCommitCompletion = nil
+            cancel()
+            completion?()
+        } else if isAnimatingCancelBack {
+            let completion = pendingCancelCompletion
+            pendingCancelCompletion = nil
+            cancel()
+            completion?()
+        }
     }
 
     func requestScreenRecording() {
@@ -266,7 +314,7 @@ final class SpaceTransitionAnimator {
 
         let startGen = activeGeneration
         let frame = screen.frame
-        let scale = min(max(1.0, screen.backingScaleFactor), 1.5)
+        let scale = previews.captureScale(for: frame.size, backingScale: screen.backingScaleFactor)
 
         guard let snapshot = await captureDisplay(displayNumber: displayNumber, frame: frame, scale: scale) else {
             return false
@@ -291,7 +339,7 @@ final class SpaceTransitionAnimator {
         isAnimatingCommitOut = true
         commitSwitchConfirmed = true
         let generation = activeGeneration
-        let duration: CFTimeInterval = (speed == .smooth) ? 0.23 : 0.14
+        let duration: CFTimeInterval = (speed == .smooth) ? 0.135 : 0.085
         let target = SpaceSlide(direction: direction, size: window.frame.size).translation(1)
 
         animateLayer(layer, from: CATransform3DIdentity, to: target, duration: duration, generation: generation) { [weak self] in
@@ -318,6 +366,8 @@ final class SpaceTransitionAnimator {
 
         finishCommitSlideImmediatelyIfNeeded()
         cancel()
+        settledCapture?.cancel()
+        settledCapture = nil
         guard #available(macOS 14.0, *) else { return }
 
         let gen = activeGeneration
@@ -334,19 +384,45 @@ final class SpaceTransitionAnimator {
         let frame = screen.frame
         let scale = previews.captureScale(for: frame.size, backingScale: screen.backingScaleFactor)
         let incomingImage = plan.targetSpaceID.flatMap { previews.preview(on: plan.displayID, for: $0) }
+        hasIncomingPreview = (incomingImage != nil)
 
-        // Prefer this gesture's capture to an older one from the same Space.
+        // Priority 1: fresh prefetched snapshot (from touch-down or settled landing with no input since).
         let now = ProcessInfo.processInfo.systemUptime
-        if inFlightPrefetch == nil, let prefetched = prefetchedSnapshot,
+        if let prefetched = prefetchedSnapshot,
            prefetched.displayID == plan.displayID,
            prefetched.spaceID == plan.originSpaceID,
-           (now - prefetched.at) < 1.5 {
+           ((now - prefetched.at) < 0.35 || ((now - prefetched.at) < 2.5 && !hasUserInputSince(prefetched.at))) {
             prefetchedSnapshot = nil
+            inFlightPrefetch?.task.cancel()
+            inFlightPrefetch = nil
             #if DEBUG
             swipeLog.log("overlay beginInteractive (\(String(describing: plan.direction), privacy: .public)): capture=0ms (prefetch hit) previewCached=\(incomingImage != nil)")
             #endif
             activateInteractiveOverlay(
                 snapshot: prefetched.image,
+                incomingImage: incomingImage,
+                plan: plan,
+                frame: frame,
+                scale: scale,
+                generation: gen
+            )
+            return
+        }
+
+        // Priority 2: rapid-chaining reuse (< 350ms after landing with no user input).
+        if let landed = lastLanded,
+           landed.displayID == plan.displayID,
+           landed.spaceID == plan.originSpaceID,
+           (now - landed.at) < 0.35,
+           !hasUserInputSince(landed.at),
+           let cachedOrigin = previews.preview(on: plan.displayID, for: plan.originSpaceID) {
+            inFlightPrefetch?.task.cancel()
+            inFlightPrefetch = nil
+            #if DEBUG
+            swipeLog.log("overlay beginInteractive (\(String(describing: plan.direction), privacy: .public)): capture=0ms (rapid-chain hit) previewCached=\(incomingImage != nil)")
+            #endif
+            activateInteractiveOverlay(
+                snapshot: cachedOrigin,
                 incomingImage: incomingImage,
                 plan: plan,
                 frame: frame,
@@ -402,6 +478,13 @@ final class SpaceTransitionAnimator {
         generation: UInt64
     ) {
         guard activeGeneration == generation else { return }
+        if let pending = pendingInteractiveFinish, !pending.committed, latestInteractiveProgress < 0.08 {
+            // Tiny aborted gesture already lifted before capture completed: skip flashing the overlay.
+            pendingInteractiveFinish = nil
+            cancel()
+            pending.onComplete(false)
+            return
+        }
         present(
             image: snapshot,
             incomingImage: incomingImage,
@@ -415,7 +498,10 @@ final class SpaceTransitionAnimator {
 
         if let pending = pendingInteractiveFinish {
             pendingInteractiveFinish = nil
-            runInteractiveFinish(committed: pending.committed, speed: pending.speed, onComplete: pending.onComplete)
+            if !pending.committed {
+                updateInteractive(progress: latestInteractiveProgress)
+            }
+            runInteractiveFinish(committed: pending.committed, velocity: pending.velocity, speed: pending.speed, onComplete: pending.onComplete)
         } else {
             updateInteractive(progress: latestInteractiveProgress)
         }
@@ -436,19 +522,19 @@ final class SpaceTransitionAnimator {
         CATransaction.commit()
     }
 
-    func finishInteractive(committed: Bool, speed: TransitionSpeed, onComplete: @escaping (Bool) -> Void) {
+    func finishInteractive(committed: Bool, velocity: Double = 0, speed: TransitionSpeed, onComplete: @escaping (Bool) -> Void) {
         guard interactivePlan != nil else {
             onComplete(false)
             return
         }
         if !interactiveReady {
-            pendingInteractiveFinish = (committed, speed, onComplete)
+            pendingInteractiveFinish = (committed, velocity, speed, onComplete)
             return
         }
-        runInteractiveFinish(committed: committed, speed: speed, onComplete: onComplete)
+        runInteractiveFinish(committed: committed, velocity: velocity, speed: speed, onComplete: onComplete)
     }
 
-    private func runInteractiveFinish(committed: Bool, speed: TransitionSpeed, onComplete: @escaping (Bool) -> Void) {
+    private func runInteractiveFinish(committed: Bool, velocity: Double, speed: TransitionSpeed, onComplete: @escaping (Bool) -> Void) {
         guard let plan = interactivePlan,
               let direction = activeDirection,
               let layer = stripLayer,
@@ -464,21 +550,26 @@ final class SpaceTransitionAnimator {
         let currentTransform = layer.presentation()?.transform ?? layer.transform
 
         guard committed, let targetID = plan.targetSpaceID else {
-            // Cancel or edge rubber-band: spring smoothly back to 0 — ZERO Space switches posted!
-            let duration: CFTimeInterval = max(0.11, min(0.20, renderedInteractiveProgress * 0.45 + 0.10))
+            // Cancel or edge rubber-band: crisp spring back to 0 — ZERO Space switches posted,
+            // and immediately interruptible by any new swipe!
+            isAnimatingCancelBack = true
+            pendingCancelCompletion = { onComplete(false) }
+            let duration: CFTimeInterval = max(0.080, min(0.135, renderedInteractiveProgress * 0.25 + 0.075))
             animateLayer(layer, from: currentTransform, to: CATransform3DIdentity, duration: duration, generation: generation) { [weak self] in
                 guard let self, self.activeGeneration == generation else { return }
+                let completion = self.pendingCancelCompletion
+                self.pendingCancelCompletion = nil
                 self.cancel()
-                onComplete(false)
+                completion?()
             }
             return
         }
 
         isAnimatingCommitOut = true
+        isAnimatingCancelBack = false
         commitSwitchConfirmed = false
         let remaining = max(0.05, 1.0 - renderedInteractiveProgress)
-        let baseDuration: CFTimeInterval = (speed == .smooth) ? 0.24 : 0.15
-        let duration = max(0.11, baseDuration * remaining)
+        let duration = SwipeResponse.commitSlideDuration(remaining: remaining, velocity: velocity, speed: speed)
         let target = SpaceSlide(direction: direction, size: window.frame.size).translation(1)
 
         var slideFinished = false
@@ -488,47 +579,54 @@ final class SpaceTransitionAnimator {
         let checkCurrent = isSpaceCurrentCheck
         let deltaLookup = liveStripDeltaLookup
         let onLanded = onTargetLandedHandler
+        let hadPreview = hasIncomingPreview
 
         pendingCommitCompletion = { onComplete(true) }
 
         func finalizeIfBothDone() {
             guard self.activeGeneration == generation, slideFinished, switchDone else { return }
             if switchSucceeded {
-                // Only dissolve the preview once both the full slide and the real
-                // switch have finished. Never reveal intermediate Spaces.
-                self.overlayWindow?.backgroundColor = .clear
-                CATransaction.begin()
-                CATransaction.setCompletionBlock { [weak self] in
-                    Task { @MainActor in
-                        guard let self, self.activeGeneration == generation else { return }
-                        self.finishCommitSlideImmediatelyIfNeeded()
+                if hadPreview {
+                    // Incoming preview already matches the live Space at progress = 1.0:
+                    // tear down in 0ms for instant interactivity and zero double-exposure ghosting.
+                    self.finishCommitSlideImmediatelyIfNeeded()
+                } else {
+                    // First-visit labeled placeholder: crisp 35ms dissolve into live Space.
+                    self.overlayWindow?.backgroundColor = .clear
+                    CATransaction.begin()
+                    CATransaction.setCompletionBlock { [weak self] in
+                        Task { @MainActor in
+                            guard let self, self.activeGeneration == generation else { return }
+                            self.finishCommitSlideImmediatelyIfNeeded()
+                        }
                     }
+                    CATransaction.setDisableActions(true)
+                    let fade = CABasicAnimation(keyPath: "opacity")
+                    fade.fromValue = 1.0
+                    fade.toValue = 0.0
+                    fade.duration = 0.035
+                    layer.opacity = 0
+                    layer.add(fade, forKey: "grindowReveal")
+                    CATransaction.commit()
                 }
-                CATransaction.setDisableActions(true)
-                let fade = CABasicAnimation(keyPath: "opacity")
-                fade.fromValue = 1.0
-                fade.toValue = 0.0
-                fade.duration = 0.065
-                layer.opacity = 0
-                layer.add(fade, forKey: "grindowReveal")
-                CATransaction.commit()
             } else {
                 // macOS refused both switch bursts: spring back cleanly behind the opaque backdrop
                 // so Space A is never exposed behind itself, and report didCommit = false.
                 self.pendingCommitCompletion = nil
                 self.isAnimatingCommitOut = false
-                self.animateLayer(layer, from: target, to: CATransform3DIdentity, duration: 0.14, generation: generation) { [weak self] in
+                self.isAnimatingCancelBack = true
+                self.pendingCancelCompletion = { onComplete(false) }
+                self.animateLayer(layer, from: target, to: CATransform3DIdentity, duration: 0.12, generation: generation) { [weak self] in
                     guard let self, self.activeGeneration == generation else { return }
+                    let completion = self.pendingCancelCompletion
+                    self.pendingCancelCompletion = nil
                     self.cancel()
-                    onComplete(false)
+                    completion?()
                 }
             }
         }
 
-        let slide = SpaceSlide(direction: direction, size: window.frame.size)
-        let glide = renderedInteractiveProgress < SwipeResponse.glideThreshold
-            ? slide.translation(SwipeResponse.glideTarget) : nil
-        animateLayer(layer, from: currentTransform, to: target, via: glide, duration: duration, generation: generation) { [weak self] in
+        animateLayer(layer, from: currentTransform, to: target, duration: duration, generation: generation) { [weak self] in
             guard self?.activeGeneration == generation else { return }
             slideFinished = true
             finalizeIfBothDone()
@@ -550,13 +648,13 @@ final class SpaceTransitionAnimator {
                 let dir: StrafeDirection = delta > 0 ? StrafeDirectionRight : StrafeDirectionLeft
                 if strafe_post_switch_gestures(dir, UInt32(abs(delta)), point) {
                     for attempt in 0..<2 {
-                        let polls = (attempt == 0) ? 45 : 40
+                        let polls = (attempt == 0) ? 75 : 65
                         for _ in 0..<polls {
                             if checkCurrent?(plan.displayID, targetID) == true {
                                 confirmed = true
                                 break
                             }
-                            try? await Task.sleep(nanoseconds: 5_000_000)
+                            await self.sleepOrWakeOnSpaceChange(nanoseconds: 3_000_000, generation: generation)
                             guard self.activeGeneration == generation else { return }
                         }
                         if confirmed { break }
@@ -577,6 +675,7 @@ final class SpaceTransitionAnimator {
             #endif
             if confirmed {
                 self.commitSwitchConfirmed = true
+                self.lastLanded = (plan.displayID, targetID, ProcessInfo.processInfo.systemUptime)
                 onLanded?(plan.displayID, targetID)
             }
             switchSucceeded = confirmed
@@ -585,9 +684,35 @@ final class SpaceTransitionAnimator {
         }
     }
 
+    private func sleepOrWakeOnSpaceChange(nanoseconds: UInt64, generation: UInt64) async {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            guard self.activeGeneration == generation else {
+                continuation.resume()
+                return
+            }
+            self.switchWakeTimerTask?.cancel()
+            self.switchWakeToken &+= 1
+            let token = self.switchWakeToken
+            self.switchWakeContinuation = continuation
+            self.switchWakeTimerTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: nanoseconds)
+                guard let self, self.activeGeneration == generation, self.switchWakeToken == token else { return }
+                self.switchWakeTimerTask = nil
+                let cont = self.switchWakeContinuation
+                self.switchWakeContinuation = nil
+                cont?.resume()
+            }
+        }
+    }
+
     /// Immediately removes any active transition overlay.
     func cancel() {
         activeGeneration &+= 1
+        switchWakeTimerTask?.cancel()
+        switchWakeTimerTask = nil
+        let wake = switchWakeContinuation
+        switchWakeContinuation = nil
+        wake?.resume()
         failsafeTask?.cancel()
         failsafeTask = nil
         activeDirection = nil
@@ -601,8 +726,11 @@ final class SpaceTransitionAnimator {
         onTargetLandedHandler = nil
         isAnimatingOut = false
         isAnimatingCommitOut = false
+        isAnimatingCancelBack = false
         commitSwitchConfirmed = false
+        hasIncomingPreview = false
         pendingCommitCompletion = nil
+        pendingCancelCompletion = nil
         stripLayer?.removeAllAnimations()
         stripLayer?.removeFromSuperlayer()
         stripLayer = nil
@@ -616,7 +744,6 @@ final class SpaceTransitionAnimator {
         _ layer: CALayer,
         from: CATransform3D,
         to: CATransform3D,
-        via glide: CATransform3D? = nil,
         duration: CFTimeInterval,
         generation: UInt64,
         completion: @escaping @MainActor () -> Void
@@ -630,17 +757,11 @@ final class SpaceTransitionAnimator {
         }
 
         CATransaction.setDisableActions(true)
-        let anim = CAKeyframeAnimation(keyPath: "transform")
-        let settle = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
-        if let glide {
-            // Match the native gesture's early-lift handoff, then ease into place.
-            anim.values = [from, glide, to].map { NSValue(caTransform3D: $0) }
-            anim.keyTimes = [0, NSNumber(value: SwipeResponse.glideDuration / duration), 1]
-            anim.timingFunctions = [CAMediaTimingFunction(controlPoints: 0.33, 0.66, 0.67, 0.95), settle]
-        } else {
-            anim.values = [from, to].map { NSValue(caTransform3D: $0) }
-            anim.timingFunctions = [settle]
-        }
+        let anim = CABasicAnimation(keyPath: "transform")
+        anim.fromValue = NSValue(caTransform3D: from)
+        anim.toValue = NSValue(caTransform3D: to)
+        // Fast immediate takeoff matching finger momentum, silky deceleration with zero overshoot.
+        anim.timingFunction = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.30, 1.0)
         anim.duration = duration
         anim.fillMode = .forwards
         anim.isRemovedOnCompletion = false
@@ -661,11 +782,6 @@ final class SpaceTransitionAnimator {
         config.height = max(1, Int((frame.height * scale).rounded()))
         config.showsCursor = false
         config.scalesToFit = true
-
-        // Belt-and-suspenders: exclude the HUD panel via sharingType = .none during capture
-        // (zero visual blink on screen) in addition to SCContentFilter(excludingWindows:).
-        onCaptureExclusionChanged?(true)
-        defer { onCaptureExclusionChanged?(false) }
 
         if let cached = cachedFilters[displayNumber] as? SCContentFilter {
             if let image = try? await SCScreenshotManager.captureImage(contentFilter: cached, configuration: config) {
@@ -755,6 +871,8 @@ final class SpaceTransitionAnimator {
         window.ignoresMouseEvents = true
         window.hidesOnDeactivate = false
         window.isReleasedWhenClosed = false
+        // Permanently exclude the transition overlay from ScreenCaptureKit snapshots.
+        window.sharingType = .none
         // The HUD lives one level higher in the same stationary overlay.
         window.level = .popUpMenu
         window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]

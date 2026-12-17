@@ -320,7 +320,7 @@ final class TouchFilterTests: XCTestCase {
         XCTAssertTrue(drag.isActive)
         XCTAssertEqual(beganActions.count, 2)
         if case .began(let p) = beganActions[0] { XCTAssertEqual(p, 0, accuracy: 0.0001) } else { XCTFail("Expected .began") }
-        if case .changed(let p) = beganActions[1] { XCTAssertEqual(p, 0.066, accuracy: 0.001) } else { XCTFail("Expected .changed") }
+        if case .changed(let p) = beganActions[1] { XCTAssertEqual(p, 0.03 * SwipeResponse.gain, accuracy: 0.001) } else { XCTFail("Expected .changed") }
 
         // Reversing past 0 clamps at 0.0 because left side is not adjacent.
         let reversed = drag.update(contacts: moved(threeRest, dx: 0.10), at: 1.04, invertSwipes: true) { _ in rightOnlyPlan }
@@ -343,9 +343,9 @@ final class TouchFilterTests: XCTestCase {
         let commitActions = drag.finishOnLift()
         XCTAssertFalse(drag.isActive)
         if case .ended(let p, let v, let outcome)? = commitActions.first {
-            XCTAssertGreaterThanOrEqual(p, 0.43)
-            XCTAssertGreaterThanOrEqual(v, 3.0)
-            XCTAssertLessThanOrEqual(v, 12.0)
+            XCTAssertGreaterThanOrEqual(p, 0.50)
+            XCTAssertGreaterThanOrEqual(v, 16.0)
+            XCTAssertLessThanOrEqual(v, 36.0)
             XCTAssertTrue(outcome.committed)
             XCTAssertEqual(outcome.targetSpaceID, 42)
         } else {
@@ -402,7 +402,7 @@ final class TouchFilterTests: XCTestCase {
                                                pointX: 0, pointY: 0)
                     }
                     XCTAssertEqual(native.previewTargetSpaceID, overlay.previewTargetSpaceID)
-                    guard case .finished(_, let progress, let committed)? = overlay.finishOnLift().first else {
+                    guard case .finished(_, let progress, _, let committed)? = overlay.finishOnLift().first else {
                         return XCTFail("Vertical drag never locked at travel \(distance)")
                     }
                     switch native.finishOnLift().first {
@@ -447,7 +447,7 @@ final class TouchFilterTests: XCTestCase {
         XCTAssertEqual(drag.previewTargetSpaceID, 30)
         let commit = drag.finishOnLift()
         XCTAssertFalse(drag.isActive)
-        if case .finished(let p, _, let committed)? = commit.first {
+        if case .finished(let p, _, _, let committed)? = commit.first {
             XCTAssertEqual(p, downPlan)
             XCTAssertTrue(committed)
         } else {
@@ -474,10 +474,220 @@ final class TouchFilterTests: XCTestCase {
             XCTFail("Expected damped edge progress")
         }
         let edgeFinish = drag.finishOnLift()
-        if case .finished(_, _, let committed)? = edgeFinish.first {
+        if case .finished(_, _, _, let committed)? = edgeFinish.first {
             XCTAssertFalse(committed)
         } else {
             XCTFail("Expected uncommitted edge finish")
         }
+    }
+
+    func testTrackpadAspectRatioEqualizesHorizontalAndVerticalPhysicalTravel() {
+        var overlay = InteractiveOverlayDrag()
+        let rightPlan = InteractiveOverlayPlan(
+            displayID: "D1", originSpaceID: 54, direction: .right,
+            targetSpaceID: 3, stripDelta: -4, pointX: 500, pointY: 500
+        )
+
+        // MacBook trackpad (~1.6:1): a natural 14mm horizontal arc (dx=-0.085, dy=0.06)
+        // is physically 1.42x wider than tall and must lock horizontal & commit!
+        _ = overlay.update(contacts: threeRest, at: 1.00, invertSwipes: true, aspectRatio: 1.6) { _ in rightPlan }
+        let began = overlay.update(
+            contacts: moved(threeRest, dx: -0.085, dy: 0.06),
+            at: 1.06,
+            invertSwipes: true,
+            aspectRatio: 1.6
+        ) { dir in
+            XCTAssertEqual(dir, .right)
+            return rightPlan
+        }
+        XCTAssertTrue(overlay.isActive)
+        if case .began(_, let progress)? = began.first {
+            XCTAssertEqual(progress, 0.085 * 1.6 * SwipeResponse.gain, accuracy: 0.002)
+        } else {
+            XCTFail("Expected horizontal lock with MacBook aspect ratio")
+        }
+        if case .finished(_, _, _, let committed)? = overlay.finishOnLift(at: 1.07).first {
+            XCTAssertTrue(committed)
+        } else {
+            XCTFail("Expected committed horizontal swipe")
+        }
+    }
+
+    func testFastFlickWithLiftDecelerationAndDuplicateFramesCommits() {
+        var overlay = InteractiveOverlayDrag()
+        let rightPlan = InteractiveOverlayPlan(
+            displayID: "D1", originSpaceID: 54, direction: .right,
+            targetSpaceID: 3, stripDelta: -4, pointX: 500, pointY: 500
+        )
+
+        // Brisk short flick (dx = -0.055 -> progress ~ 0.143 < 0.20 distance threshold),
+        // followed by two duplicate/stationary frames right before lift as skin leaves glass.
+        _ = overlay.update(contacts: threeRest, at: 1.000, invertSwipes: true) { _ in rightPlan }
+        _ = overlay.update(contacts: moved(threeRest, dx: -0.020), at: 1.010, invertSwipes: true) { _ in rightPlan }
+        _ = overlay.update(contacts: moved(threeRest, dx: -0.055), at: 1.024, invertSwipes: true) { _ in rightPlan }
+        // Two duplicate stationary frames (16ms total) + tiny 0.001 fingertip roll-off.
+        _ = overlay.update(contacts: moved(threeRest, dx: -0.055), at: 1.032, invertSwipes: true) { _ in rightPlan }
+        _ = overlay.update(contacts: moved(threeRest, dx: -0.054), at: 1.040, invertSwipes: true) { _ in rightPlan }
+
+        guard case .finished(_, _, let vel, let committed)? = overlay.finishOnLift(at: 1.048).first else {
+            return XCTFail("Expected finished action")
+        }
+        XCTAssertTrue(committed, "Fast flick with lift deceleration must commit instead of bouncing back")
+        XCTAssertGreaterThan(vel, 1.0)
+    }
+
+    func testIntentionalPullbackAndLongPauseCancelCleanly() {
+        var overlay = InteractiveOverlayDrag()
+        let downPlan = InteractiveOverlayPlan(
+            displayID: "D1", originSpaceID: 3, direction: .down,
+            targetSpaceID: 45, stripDelta: 3, pointX: 500, pointY: 500
+        )
+
+        // 1. Drag out past 0.30 then intentionally pull back toward 0 -> must cancel.
+        _ = overlay.update(contacts: threeRest, at: 1.00, invertSwipes: true) { _ in downPlan }
+        _ = overlay.update(contacts: moved(threeRest, dy: 0.06), at: 1.04, invertSwipes: true) { _ in downPlan }
+        _ = overlay.update(contacts: moved(threeRest, dy: 0.14), at: 1.08, invertSwipes: true) { _ in downPlan }
+        _ = overlay.update(contacts: moved(threeRest, dy: 0.05), at: 1.14, invertSwipes: true) { _ in downPlan }
+        if case .finished(_, _, _, let committed)? = overlay.finishOnLift(at: 1.16).first {
+            XCTAssertFalse(committed, "Intentional pullback must cancel cleanly")
+        } else {
+            XCTFail("Expected cancel on pullback")
+        }
+
+        // 2. Drag slightly (below distance threshold), pause motionless for 120ms, lift -> must cancel.
+        _ = overlay.update(contacts: threeRest, at: 2.00, invertSwipes: true) { _ in downPlan }
+        _ = overlay.update(contacts: moved(threeRest, dy: 0.04), at: 2.02, invertSwipes: true) { _ in downPlan }
+        if case .finished(_, _, _, let committed)? = overlay.finishOnLift(at: 2.15).first {
+            XCTAssertFalse(committed, "Long pause below distance threshold must cancel cleanly")
+        } else {
+            XCTFail("Expected cancel after pause")
+        }
+    }
+
+    func testStaggeredLiftAndSingleFrameFlickPreserveFinalTravel() {
+        let rightPlan = InteractiveOverlayPlan(
+            displayID: "D1", originSpaceID: 54, direction: .right,
+            targetSpaceID: 3, stripDelta: -4, pointX: 500, pointY: 500
+        )
+
+        // Case 1: Active drag with tiny initial progress, then 1 finger lifts early while
+        // the remaining 2 fingers + ended finger move to -0.06 -> must fold in and commit!
+        var overlay = InteractiveOverlayDrag()
+        _ = overlay.update(contacts: threeRest, at: 1.000, invertSwipes: true) { _ in rightPlan }
+        _ = overlay.update(contacts: moved(threeRest, dx: -0.012), at: 1.008, invertSwipes: true) { _ in rightPlan }
+        XCTAssertTrue(overlay.isActive)
+        let movedAll = moved(threeRest, dx: -0.060)
+        let staggered = overlay.update(
+            contacts: Array(movedAll.prefix(2)),
+            liftedContacts: [movedAll[2]],
+            at: 1.018,
+            invertSwipes: true
+        ) { _ in rightPlan }
+        guard case .finished(_, let progress, _, let committed)? = staggered.last else {
+            return XCTFail("Expected finished action on staggered lift")
+        }
+        XCTAssertGreaterThanOrEqual(progress, 0.15)
+        XCTAssertTrue(committed, "Staggered lift must preserve final motion and commit")
+
+        // Case 2: Ultra-fast 1-frame flick where 1 finger already ended on frame 1!
+        var fastOverlay = InteractiveOverlayDrag()
+        _ = fastOverlay.update(contacts: threeRest, at: 2.000, invertSwipes: true) { _ in rightPlan }
+        let fastMoved = moved(threeRest, dx: -0.055)
+        let fastActions = fastOverlay.update(
+            contacts: Array(fastMoved.prefix(2)),
+            liftedContacts: [fastMoved[2]],
+            at: 2.012,
+            invertSwipes: true
+        ) { _ in rightPlan }
+        guard case .finished(_, let fastProg, _, let fastCommitted)? = fastActions.last else {
+            return XCTFail("Expected 1-frame ultra-fast flick to lock and finish")
+        }
+        XCTAssertGreaterThan(fastProg, 0.12)
+        XCTAssertTrue(fastCommitted)
+    }
+
+    func testBusyPlanRetriesOnNextFrameWithoutPermanentlyDeclining() {
+        var horizontal = InteractiveHorizontalDrag()
+        let hPlan = InteractiveHorizontalPlan(
+            displayID: "D1", leftTargetSpaceID: 1, rightTargetSpaceID: 3, pointX: 0, pointY: 0
+        )
+        var isBusy = true
+        _ = horizontal.update(contacts: threeRest, at: 1.000, invertSwipes: true) { _ in .ready(hPlan) }
+        // Frame 1: previous switch still confirming -> returns .busy (must NOT decline!).
+        let busyActions = horizontal.update(contacts: moved(threeRest, dx: -0.02), at: 1.008, invertSwipes: true) { _ in
+            isBusy ? .busy : .ready(hPlan)
+        }
+        XCTAssertTrue(busyActions.isEmpty)
+        XCTAssertFalse(horizontal.isActive)
+
+        // Frame 2 (8ms later): switch confirmed -> locks seamlessly!
+        isBusy = false
+        let readyActions = horizontal.update(contacts: moved(threeRest, dx: -0.04), at: 1.016, invertSwipes: true) { _ in
+            isBusy ? .busy : .ready(hPlan)
+        }
+        XCTAssertTrue(horizontal.isActive)
+        XCTAssertEqual(readyActions.count, 2)
+
+        // Same retry guarantee for InteractiveOverlayDrag.
+        var overlay = InteractiveOverlayDrag()
+        let oPlan = InteractiveOverlayPlan(
+            displayID: "D1", originSpaceID: 3, direction: .down,
+            targetSpaceID: 45, stripDelta: 3, pointX: 0, pointY: 0
+        )
+        isBusy = true
+        _ = overlay.update(contacts: threeRest, at: 2.000, invertSwipes: true) { _ in .ready(oPlan) }
+        XCTAssertTrue(overlay.update(contacts: moved(threeRest, dy: 0.02), at: 2.008, invertSwipes: true) { _ in
+            isBusy ? .busy : .ready(oPlan)
+        }.isEmpty)
+        isBusy = false
+        let oReady = overlay.update(contacts: moved(threeRest, dy: 0.04), at: 2.016, invertSwipes: true) { _ in
+            isBusy ? .busy : .ready(oPlan)
+        }
+        XCTAssertTrue(overlay.isActive)
+        XCTAssertEqual(oReady.count, 1)
+    }
+
+    func testTouchFilterReportsShortHoldState() {
+        var pipeline = SwipeInputPipeline()
+        _ = pipeline.process(TouchReport(touching: threeRest, beganCount: 3, lifted: false), at: 1.00, pointerButtonDown: false)
+        XCTAssertFalse(pipeline.isHoldingShortReport)
+        // Transient empty frame -> held for partialHoldSeconds (60ms)
+        _ = pipeline.process(TouchReport(touching: [], beganCount: 0, lifted: false), at: 1.02, pointerButtonDown: false)
+        XCTAssertTrue(pipeline.isHoldingShortReport)
+        XCTAssertNil(pipeline.lastAccepted)
+        // Resumed 3-finger frame clears hold immediately
+        _ = pipeline.process(TouchReport(touching: moved(threeRest, dy: 0.04), beganCount: 0, lifted: false), at: 1.04, pointerButtonDown: false)
+        XCTAssertFalse(pipeline.isHoldingShortReport)
+        XCTAssertNotNil(pipeline.lastAccepted)
+    }
+
+    func testCommitSlideDurationScalesSnappilyWithVelocityAndRemaining() {
+        let slowSmooth = SwipeResponse.commitSlideDuration(remaining: 0.85, velocity: 0.5, speed: .smooth)
+        let fastSmooth = SwipeResponse.commitSlideDuration(remaining: 0.85, velocity: 6.0, speed: .smooth)
+        let fastQuick = SwipeResponse.commitSlideDuration(remaining: 0.85, velocity: 6.0, speed: .quick)
+        XCTAssertLessThan(fastSmooth, slowSmooth)
+        XCTAssertLessThan(fastQuick, fastSmooth)
+        XCTAssertGreaterThanOrEqual(fastSmooth, 0.072)
+        XCTAssertLessThanOrEqual(slowSmooth, 0.155)
+        XCTAssertGreaterThanOrEqual(fastQuick, 0.052)
+        XCTAssertLessThanOrEqual(fastQuick, 0.100)
+    }
+
+    func testVelocityTrackerIgnoresCoalescedSubMillisecondBurstsAndTracksZeroCrossing() {
+        var tracker = SwipeVelocityTracker()
+        tracker.record(progress: 0.0, at: 1.000)
+        tracker.record(progress: 0.12, at: 1.012)
+        // Sub-2ms noisy micro-step backward must NOT flip release velocity negative or spike wildly.
+        tracker.record(progress: 0.119, at: 1.0125)
+        let rel = tracker.evaluateRelease(progress: 0.119, at: 1.015)
+        XCTAssertFalse(rel.pulledBack)
+        XCTAssertGreaterThan(rel.velocity, 5.0)
+
+        // Crossing zero cleanly resets pullback tracking for the opposite direction.
+        tracker.record(progress: -0.10, at: 1.040)
+        tracker.record(progress: -0.22, at: 1.060)
+        let flipped = tracker.evaluateRelease(progress: -0.22, at: 1.065)
+        XCTAssertFalse(flipped.pulledBack)
+        XCTAssertLessThan(flipped.velocity, -2.0)
     }
 }
